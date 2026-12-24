@@ -1,0 +1,216 @@
+from datetime import timedelta
+import re
+import secrets
+from django.conf import settings
+from django.contrib.auth.hashers import check_password, make_password
+from django.db import transaction
+from django.db.models import Sum
+from django.utils import timezone
+from .models import Customer, PhoneOTP
+from .sms import get_sms_provider
+
+OTP_FORMAT_REGEX = re.compile(r'^\d{6}$')
+
+
+class OTPError(Exception):
+    def __init__(self, message, status_code=400, retry_after=None):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+class OTPCooldownError(OTPError):
+    def __init__(self, message, retry_after):
+        super().__init__(message, status_code=429, retry_after=retry_after)
+
+
+class OTPRateLimitError(OTPError):
+    def __init__(self, message, retry_after=None):
+        super().__init__(message, status_code=429, retry_after=retry_after)
+
+
+class OTPVerificationError(OTPError):
+    def __init__(self, message, status_code=400):
+        super().__init__(message, status_code=status_code)
+
+
+def _get_otp_settings():
+    return {
+        'expiry_seconds': getattr(settings, 'OTP_EXPIRY_SECONDS', 300),
+        'max_attempts': getattr(settings, 'OTP_MAX_ATTEMPTS', 5),
+        'cooldown_seconds': getattr(settings, 'OTP_RESEND_COOLDOWN_SECONDS', 60),
+        'request_window_seconds': getattr(settings, 'OTP_REQUEST_WINDOW_SECONDS', 900),
+        'request_max_per_window': getattr(settings, 'OTP_REQUEST_MAX_PER_WINDOW', 5),
+        'verify_window_seconds': getattr(settings, 'OTP_VERIFY_WINDOW_SECONDS', 900),
+        'verify_max_failures_per_window': getattr(
+            settings,
+            'OTP_VERIFY_MAX_FAILURES_PER_WINDOW',
+            15,
+        ),
+    }
+
+
+def generate_secure_otp():
+    return f'{secrets.randbelow(1_000_000):06d}'
+
+
+def hash_otp(mobile_number, raw_otp):
+    return make_password(f'{mobile_number}:{raw_otp}')
+
+
+def verify_otp_hash(mobile_number, raw_otp, otp_hash):
+    return check_password(f'{mobile_number}:{raw_otp}', otp_hash)
+
+
+def issue_otp(mobile_number, requested_ip=None):
+    cfg = _get_otp_settings()
+    now = timezone.now()
+
+    latest_otp = (
+        PhoneOTP.objects
+        .filter(mobile_number=mobile_number)
+        .order_by('-created_at')
+        .first()
+    )
+    if latest_otp is not None:
+        elapsed = (now - latest_otp.created_at).total_seconds()
+        if elapsed < cfg['cooldown_seconds']:
+            retry_after = max(1, int(cfg['cooldown_seconds'] - elapsed + 0.999))
+            raise OTPCooldownError(
+                f'Please wait {retry_after} seconds before requesting another OTP.',
+                retry_after=retry_after,
+            )
+
+    window_start = now - timedelta(seconds=cfg['request_window_seconds'])
+    recent_request_count = PhoneOTP.objects.filter(
+        mobile_number=mobile_number,
+        created_at__gte=window_start,
+    ).count()
+    if recent_request_count >= cfg['request_max_per_window']:
+        raise OTPRateLimitError(
+            'Too many OTP requests for this mobile number. Please try again later.',
+            retry_after=cfg['request_window_seconds'],
+        )
+
+    raw_otp = generate_secure_otp()
+    otp_hash = hash_otp(mobile_number, raw_otp)
+    expires_at = now + timedelta(seconds=cfg['expiry_seconds'])
+    expiry_minutes = max(1, cfg['expiry_seconds'] // 60)
+
+    provider = get_sms_provider()
+
+    with transaction.atomic():
+        # Invalidate any previously issued active OTPs for this mobile number
+        PhoneOTP.objects.select_for_update().filter(
+            mobile_number=mobile_number,
+            is_used=False,
+            is_invalidated=False,
+        ).update(is_invalidated=True)
+
+        PhoneOTP.objects.create(
+            mobile_number=mobile_number,
+            otp_hash=otp_hash,
+            expires_at=expires_at,
+            max_attempts=cfg['max_attempts'],
+            requested_ip=requested_ip,
+        )
+
+        # Deliver inside transaction so provider failures roll back un-delivered OTPs
+        provider.send_otp(mobile_number, raw_otp, expiry_minutes=expiry_minutes)
+
+    return {
+        'cooldown_seconds': cfg['cooldown_seconds'],
+        'expires_in_seconds': cfg['expiry_seconds'],
+    }
+
+
+def verify_otp_and_login_customer(mobile_number, raw_otp):
+    cfg = _get_otp_settings()
+    otp_code = str(raw_otp or '').strip()
+
+    if not OTP_FORMAT_REGEX.fullmatch(otp_code):
+        raise OTPVerificationError('Enter a valid 6-digit OTP.')
+
+    now = timezone.now()
+    window_start = now - timedelta(seconds=cfg['verify_window_seconds'])
+    recent_failures = (
+        PhoneOTP.objects
+        .filter(mobile_number=mobile_number, created_at__gte=window_start)
+        .aggregate(total_attempts=Sum('attempt_count'))
+        .get('total_attempts')
+        or 0
+    )
+    if recent_failures >= cfg['verify_max_failures_per_window']:
+        raise OTPRateLimitError(
+            'Too many failed OTP verification attempts. Please try again later.',
+            retry_after=cfg['verify_window_seconds'],
+        )
+
+    failure_error = None
+    customer = None
+    created = False
+
+    # Commit attempt_count / invalidation updates cleanly before raising on failure
+    with transaction.atomic():
+        otp_record = (
+            PhoneOTP.objects
+            .select_for_update()
+            .filter(
+                mobile_number=mobile_number,
+                is_used=False,
+                is_invalidated=False,
+            )
+            .order_by('-created_at')
+            .first()
+        )
+
+        if otp_record is None:
+            failure_error = OTPVerificationError(
+                'Invalid or expired OTP. Please request a new OTP.'
+            )
+        elif now >= otp_record.expires_at:
+            otp_record.is_invalidated = True
+            otp_record.save(update_fields=['is_invalidated'])
+            failure_error = OTPVerificationError(
+                'This OTP has expired. Please request a new OTP.'
+            )
+        elif otp_record.attempt_count >= otp_record.max_attempts:
+            otp_record.is_invalidated = True
+            otp_record.save(update_fields=['is_invalidated'])
+            failure_error = OTPVerificationError(
+                'Maximum verification attempts exceeded. Please request a new OTP.'
+            )
+        elif not verify_otp_hash(mobile_number, otp_code, otp_record.otp_hash):
+            otp_record.attempt_count += 1
+            fields_to_update = ['attempt_count']
+            if otp_record.attempt_count >= otp_record.max_attempts:
+                otp_record.is_invalidated = True
+                fields_to_update.append('is_invalidated')
+            otp_record.save(update_fields=fields_to_update)
+
+            if otp_record.is_invalidated:
+                failure_error = OTPVerificationError(
+                    'Maximum verification attempts exceeded. Please request a new OTP.'
+                )
+            else:
+                remaining = otp_record.max_attempts - otp_record.attempt_count
+                failure_error = OTPVerificationError(
+                    f'Invalid OTP. {remaining} attempt(s) remaining.'
+                )
+        else:
+            otp_record.is_used = True
+            otp_record.used_at = now
+            otp_record.save(update_fields=['is_used', 'used_at'])
+
+            customer, created = Customer.get_or_create_for_mobile(mobile_number)
+            if not customer.is_active or not customer.user.is_active:
+                failure_error = OTPVerificationError(
+                    'This customer account is inactive.',
+                    status_code=403,
+                )
+
+    if failure_error is not None:
+        raise failure_error
+
+    return customer, created

@@ -1,0 +1,26 @@
+{% extends "admin/delete_selected_confirmation.html" %}
+{% load i18n admin_urls %}
+
+{% block content %}
+{% if protected %}
+  <div class="module" style="padding: 16px; border: 1px solid #d9b08c; background: #fff8f0; margin-bottom: 18px;">
+    <h2 style="margin-top: 0; color: #8a4b08;">Cannot Permanently Delete Selected Products</h2>
+    <p>
+      One or more selected products have protected inventory movement history, active stock balances,
+      or customer order history and cannot be permanently deleted:
+    </p>
+    <ul>{{ protected|unordered_list }}</ul>
+    <p>
+      Go back to the product list and choose <strong>"Archive selected products (deactivate product &amp; active variants)"</strong>
+      to hide them safely without losing inventory or order records.
+    </p>
+  </div>
+  <p>
+    <a href="{% url opts|admin_urlname:'changelist' %}" class="button">
+      Back to product list
+    </a>
+  </p>
+{% else %}
+  {{ block.super }}
+{% endif %}
+{% endblock content %}

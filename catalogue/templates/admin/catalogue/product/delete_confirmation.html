@@ -1,0 +1,52 @@
+{% extends "admin/delete_confirmation.html" %}
+{% load i18n admin_urls %}
+
+{% block content %}
+{% if deletion_blockers and not deletion_blockers.can_delete %}
+  <div class="module" style="padding: 16px; border: 1px solid #d9b08c; background: #fff8f0; margin-bottom: 18px;">
+    <h2 style="margin-top: 0; color: #8a4b08;">Cannot Permanently Delete "{{ object.name }}"</h2>
+    <p>
+      This product cannot be permanently deleted because important store audit records depend on it:
+    </p>
+    <ul>
+      {% for reason in deletion_blockers.reasons %}
+        <li><strong>{{ reason }}</strong></li>
+      {% endfor %}
+    </ul>
+    <p>
+      To remove this product from customer browsing and prevent future purchases while preserving
+      inventory balances, movement history, and order records, <strong>archive the product instead</strong>.
+    </p>
+  </div>
+
+  {% if deletion_blockers.is_archived %}
+    <p class="help">
+      <strong>This product is already archived</strong> (product and all variants are inactive) and cannot be purchased.
+    </p>
+    <p>
+      <a href="{% url opts|admin_urlname:'change' object.pk|admin_urlquote %}" class="button">
+        Back to product
+      </a>
+    </p>
+  {% elif can_change_product %}
+    <form method="post" style="margin-top: 12px;">{% csrf_token %}
+      <div class="submit-row" style="text-align: left;">
+        <input
+          type="submit"
+          name="archive_instead"
+          value="Archive Product &amp; Deactivate Variants Instead"
+          class="default"
+        >
+        <a href="{% url opts|admin_urlname:'change' object.pk|admin_urlquote %}" class="closelink">
+          Cancel and go back
+        </a>
+      </div>
+    </form>
+  {% endif %}
+{% else %}
+  <div class="module" style="padding: 12px 16px; border: 1px solid #c5dec9; background: #f2f9f3; margin-bottom: 14px;">
+    <strong>Relationship check passed:</strong> No inventory movements, customer order history, or active stock balances depend on this product.
+  </div>
+  {{ block.super }}
+{% endif %}
+{% endblock content %}

@@ -1,3 +1,4 @@
+import io
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -32,7 +33,7 @@ class CloudinaryMediaStorageTests(SimpleTestCase):
         )
 
         def fake_upload(payload, **kwargs):
-            uploaded_payloads.append(payload)
+            uploaded_payloads.append((payload, payload.read() if hasattr(payload, 'read') else payload, getattr(payload, 'name', None)))
             uploaded_kwargs.append(kwargs)
             return {
                 'public_id': kwargs['public_id'],
@@ -67,8 +68,10 @@ class CloudinaryMediaStorageTests(SimpleTestCase):
         self.assertEqual(config_calls[0]['cloud_name'], 'demo-cloud')
         self.assertEqual(config_calls[0]['api_key'], 'key123')
         self.assertEqual(config_calls[0]['api_secret'], 'sec@456')
-        self.assertIsInstance(uploaded_payloads[0], bytes)
-        self.assertEqual(uploaded_payloads[0], b'webp-binary-data')
+        stream_obj, stream_bytes, stream_name = uploaded_payloads[0]
+        self.assertIsInstance(stream_obj, io.BytesIO)
+        self.assertTrue(bool(stream_name))
+        self.assertEqual(stream_bytes, b'webp-binary-data')
         self.assertLessEqual(len(saved_name), 100)
         self.assertTrue(saved_name.startswith('isra_mobiles/products/'))
         self.assertTrue(saved_name.endswith('.webp'))

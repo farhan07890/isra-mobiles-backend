@@ -1,9 +1,10 @@
 import importlib
+import io
 import os
 import posixpath
 import re
 import uuid
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from django.core.files.storage import Storage
 from django.utils.deconstruct import deconstructible
@@ -47,11 +48,18 @@ class CloudinaryMediaStorage(Storage):
         )
 
     def _get_cloudinary(self):
+        cloud_name, api_key, api_secret = self._resolve_credentials()
+
+        # Ensure os.environ['CLOUDINARY_URL'] is cleanly formatted before cloudinary imports
+        if 'CLOUDINARY_URL' in os.environ:
+            os.environ['CLOUDINARY_URL'] = (
+                f'cloudinary://{quote(api_key, safe="")}:{quote(api_secret, safe="")}@{cloud_name}'
+            )
+
         cloudinary = importlib.import_module('cloudinary')
         uploader = importlib.import_module('cloudinary.uploader')
         utils = importlib.import_module('cloudinary.utils')
 
-        cloud_name, api_key, api_secret = self._resolve_credentials()
         cloudinary.config(
             cloud_name=cloud_name,
             api_key=api_key,
@@ -89,8 +97,12 @@ class CloudinaryMediaStorage(Storage):
         public_id = self._normalize_public_id(name)
         file_bytes = self._read_upload_bytes(content)
 
+        # Cloudinary Python SDK requires BytesIO streams to have a `.name` attribute
+        stream = io.BytesIO(file_bytes)
+        stream.name = posixpath.basename(str(name or '').replace('\\', '/')) or 'upload.webp'
+
         result = uploader.upload(
-            file_bytes,
+            stream,
             public_id=public_id,
             resource_type='image',
             overwrite=True,

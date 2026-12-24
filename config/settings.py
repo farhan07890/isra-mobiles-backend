@@ -316,3 +316,27 @@ RAZORPAY_TEST_MODE_ONLY = True
 UNPAID_ONLINE_ORDER_EXPIRY_MINUTES = int(
     os.getenv('UNPAID_ONLINE_ORDER_EXPIRY_MINUTES', '30')
 )
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'verbose': {
+            'format': '[{asctime}] [{levelname}] [{name}] {message}',
+            'style': '{',
+        },
+    },
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+            'formatter': 'verbose',
+        },
+    },
+    'loggers': {
+        'django.request': {
+            'handlers': ['console'],
+            'level': 'ERROR',
+            'propagate': False,
+        },
+    },
+}

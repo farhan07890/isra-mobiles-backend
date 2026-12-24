@@ -10,9 +10,11 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
+import importlib.util
 from pathlib import Path
 import os
 from decimal import Decimal, InvalidOperation
+from urllib.parse import parse_qs, unquote, urlsplit
 from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -20,6 +22,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 from dotenv import load_dotenv
 
+load_dotenv(BASE_DIR / '.env')
 load_dotenv(BASE_DIR.parent / '.env')
 
 
@@ -44,6 +47,22 @@ ALLOWED_HOSTS = [
     ).split(',')
     if host.strip()
 ]
+
+_RENDER_HOSTNAME = os.getenv('RENDER_EXTERNAL_HOSTNAME', '').strip()
+if _RENDER_HOSTNAME and _RENDER_HOSTNAME not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(_RENDER_HOSTNAME)
+
+_HAS_WHITENOISE = importlib.util.find_spec('whitenoise') is not None
+_HAS_DJ_DATABASE_URL = importlib.util.find_spec('dj_database_url') is not None
+_HAS_CLOUDINARY = importlib.util.find_spec('cloudinary') is not None
+_CLOUDINARY_CONFIGURED = bool(
+    os.getenv('CLOUDINARY_URL', '').strip()
+    or (
+        os.getenv('CLOUDINARY_CLOUD_NAME', '').strip()
+        and os.getenv('CLOUDINARY_API_KEY', '').strip()
+        and os.getenv('CLOUDINARY_API_SECRET', '').strip()
+    )
+)
 
 
 # Application definition
@@ -72,6 +91,11 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
+    *(
+        ['whitenoise.middleware.WhiteNoiseMiddleware']
+        if _HAS_WHITENOISE
+        else []
+    ),
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -103,8 +127,38 @@ WSGI_APPLICATION = 'config.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
 
-DATABASES = {
-    'default': {
+def _build_database_config():
+    database_url = os.getenv('DATABASE_URL', '').strip()
+    conn_max_age = int(os.getenv('DB_CONN_MAX_AGE', '0'))
+
+    if database_url:
+        if _HAS_DJ_DATABASE_URL:
+            dj_database_url = importlib.import_module('dj_database_url')
+            cfg = dj_database_url.parse(database_url, conn_max_age=conn_max_age)
+            cfg['CONN_HEALTH_CHECKS'] = True
+            return cfg
+
+        parsed = urlsplit(database_url)
+        query = parse_qs(parsed.query)
+        options = {}
+        if 'sslmode' in query and query['sslmode']:
+            options['sslmode'] = query['sslmode'][0]
+
+        cfg = {
+            'ENGINE': 'django.db.backends.postgresql',
+            'NAME': unquote(parsed.path.lstrip('/')),
+            'USER': unquote(parsed.username or ''),
+            'PASSWORD': unquote(parsed.password or ''),
+            'HOST': parsed.hostname or '',
+            'PORT': str(parsed.port or '5432'),
+            'CONN_MAX_AGE': conn_max_age,
+            'CONN_HEALTH_CHECKS': True,
+        }
+        if options:
+            cfg['OPTIONS'] = options
+        return cfg
+
+    return {
         'ENGINE': 'django.db.backends.postgresql',
         'NAME': os.getenv('DB_NAME'),
         'USER': os.getenv('DB_USER'),
@@ -112,6 +166,10 @@ DATABASES = {
         'HOST': os.getenv('DB_HOST'),
         'PORT': os.getenv('DB_PORT'),
     }
+
+
+DATABASES = {
+    'default': _build_database_config()
 }
 
 # Password validation
@@ -148,7 +206,29 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/5.2/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+
+STORAGES = {
+    'default': {
+        'BACKEND': (
+            'core.storage.CloudinaryMediaStorage'
+            if (_HAS_CLOUDINARY and _CLOUDINARY_CONFIGURED)
+            else 'django.core.files.storage.FileSystemStorage'
+        ),
+    },
+    'staticfiles': {
+        'BACKEND': (
+            'whitenoise.storage.CompressedStaticFilesStorage'
+            if _HAS_WHITENOISE
+            else 'django.contrib.staticfiles.storage.StaticFilesStorage'
+        ),
+    },
+}
+
+if not DEBUG:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    USE_X_FORWARDED_HOST = True
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field

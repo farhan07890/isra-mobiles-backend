@@ -15,6 +15,7 @@ class NotificationAdmin(admin.ModelAdmin):
     )
     list_filter = ('notification_type', 'is_read', 'created_at')
     search_fields = (
+        'customer__email',
         'customer__mobile_number',
         'title',
         'message',

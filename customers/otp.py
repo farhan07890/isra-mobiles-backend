@@ -6,8 +6,8 @@ from django.contrib.auth.hashers import check_password, make_password
 from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
-from .models import Customer, PhoneOTP
-from .sms import get_sms_provider
+from .email_otp import get_email_otp_provider
+from .models import Customer, EmailOTP
 
 OTP_FORMAT_REGEX = re.compile(r'^\d{6}$')
 
@@ -55,21 +55,24 @@ def generate_secure_otp():
     return f'{secrets.randbelow(1_000_000):06d}'
 
 
-def hash_otp(mobile_number, raw_otp):
-    return make_password(f'{mobile_number}:{raw_otp}')
+def hash_otp(identifier, raw_otp):
+    normalized = str(identifier or '').strip().lower()
+    return make_password(f'{normalized}:{raw_otp}')
 
 
-def verify_otp_hash(mobile_number, raw_otp, otp_hash):
-    return check_password(f'{mobile_number}:{raw_otp}', otp_hash)
+def verify_otp_hash(identifier, raw_otp, otp_hash):
+    normalized = str(identifier or '').strip().lower()
+    return check_password(f'{normalized}:{raw_otp}', otp_hash)
 
 
-def issue_otp(mobile_number, requested_ip=None):
+def issue_otp(email, requested_ip=None):
+    normalized_email = str(email or '').strip().lower()
     cfg = _get_otp_settings()
     now = timezone.now()
 
     latest_otp = (
-        PhoneOTP.objects
-        .filter(mobile_number=mobile_number)
+        EmailOTP.objects
+        .filter(email=normalized_email)
         .order_by('-created_at')
         .first()
     )
@@ -83,33 +86,31 @@ def issue_otp(mobile_number, requested_ip=None):
             )
 
     window_start = now - timedelta(seconds=cfg['request_window_seconds'])
-    recent_request_count = PhoneOTP.objects.filter(
-        mobile_number=mobile_number,
+    recent_request_count = EmailOTP.objects.filter(
+        email=normalized_email,
         created_at__gte=window_start,
     ).count()
     if recent_request_count >= cfg['request_max_per_window']:
         raise OTPRateLimitError(
-            'Too many OTP requests for this mobile number. Please try again later.',
+            'Too many OTP requests for this email address. Please try again later.',
             retry_after=cfg['request_window_seconds'],
         )
 
     raw_otp = generate_secure_otp()
-    otp_hash = hash_otp(mobile_number, raw_otp)
+    otp_hash = hash_otp(normalized_email, raw_otp)
     expires_at = now + timedelta(seconds=cfg['expiry_seconds'])
     expiry_minutes = max(1, cfg['expiry_seconds'] // 60)
-
-    provider = get_sms_provider()
+    provider = get_email_otp_provider()
 
     with transaction.atomic():
-        # Invalidate any previously issued active OTPs for this mobile number
-        PhoneOTP.objects.select_for_update().filter(
-            mobile_number=mobile_number,
+        EmailOTP.objects.select_for_update().filter(
+            email=normalized_email,
             is_used=False,
             is_invalidated=False,
         ).update(is_invalidated=True)
 
-        PhoneOTP.objects.create(
-            mobile_number=mobile_number,
+        EmailOTP.objects.create(
+            email=normalized_email,
             otp_hash=otp_hash,
             expires_at=expires_at,
             max_attempts=cfg['max_attempts'],
@@ -117,7 +118,7 @@ def issue_otp(mobile_number, requested_ip=None):
         )
 
         # Deliver inside transaction so provider failures roll back un-delivered OTPs
-        provider.send_otp(mobile_number, raw_otp, expiry_minutes=expiry_minutes)
+        provider.send_otp(normalized_email, raw_otp, expiry_minutes=expiry_minutes)
 
     return {
         'cooldown_seconds': cfg['cooldown_seconds'],
@@ -125,7 +126,8 @@ def issue_otp(mobile_number, requested_ip=None):
     }
 
 
-def verify_otp_and_login_customer(mobile_number, raw_otp):
+def verify_otp_and_login_customer(email, raw_otp):
+    normalized_email = str(email or '').strip().lower()
     cfg = _get_otp_settings()
     otp_code = str(raw_otp or '').strip()
 
@@ -135,8 +137,8 @@ def verify_otp_and_login_customer(mobile_number, raw_otp):
     now = timezone.now()
     window_start = now - timedelta(seconds=cfg['verify_window_seconds'])
     recent_failures = (
-        PhoneOTP.objects
-        .filter(mobile_number=mobile_number, created_at__gte=window_start)
+        EmailOTP.objects
+        .filter(email=normalized_email, created_at__gte=window_start)
         .aggregate(total_attempts=Sum('attempt_count'))
         .get('total_attempts')
         or 0
@@ -151,13 +153,12 @@ def verify_otp_and_login_customer(mobile_number, raw_otp):
     customer = None
     created = False
 
-    # Commit attempt_count / invalidation updates cleanly before raising on failure
     with transaction.atomic():
         otp_record = (
-            PhoneOTP.objects
+            EmailOTP.objects
             .select_for_update()
             .filter(
-                mobile_number=mobile_number,
+                email=normalized_email,
                 is_used=False,
                 is_invalidated=False,
             )
@@ -181,7 +182,7 @@ def verify_otp_and_login_customer(mobile_number, raw_otp):
             failure_error = OTPVerificationError(
                 'Maximum verification attempts exceeded. Please request a new OTP.'
             )
-        elif not verify_otp_hash(mobile_number, otp_code, otp_record.otp_hash):
+        elif not verify_otp_hash(normalized_email, otp_code, otp_record.otp_hash):
             otp_record.attempt_count += 1
             fields_to_update = ['attempt_count']
             if otp_record.attempt_count >= otp_record.max_attempts:
@@ -203,7 +204,7 @@ def verify_otp_and_login_customer(mobile_number, raw_otp):
             otp_record.used_at = now
             otp_record.save(update_fields=['is_used', 'used_at'])
 
-            customer, created = Customer.get_or_create_for_mobile(mobile_number)
+            customer, created = Customer.get_or_create_for_email(normalized_email)
             if not customer.is_active or not customer.user.is_active:
                 failure_error = OTPVerificationError(
                     'This customer account is inactive.',

@@ -67,4 +67,5 @@ class Notification(models.Model):
         return False
 
     def __str__(self):
-        return f'{self.customer.mobile_number}: {self.title}'
+        identity = self.customer.email or self.customer.mobile_number or f'Customer#{self.customer_id}'
+        return f'{identity}: {self.title}'

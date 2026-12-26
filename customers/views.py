@@ -6,6 +6,7 @@ from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from .email_otp import EmailDeliveryError
 from .otp import OTPError, issue_otp, verify_otp_and_login_customer
 from .security import (
     CustomerSessionAuthentication,
@@ -20,7 +21,6 @@ from .serializers import (
     RequestOTPSerializer,
     VerifyOTPSerializer,
 )
-from .sms import SMSDeliveryError
 
 
 def _get_client_ip(request):
@@ -46,11 +46,11 @@ class RequestOTPAPIView(APIView):
     def post(self, request):
         serializer = RequestOTPSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        mobile_number = serializer.validated_data['mobile_number']
+        email = serializer.validated_data['email']
 
         try:
             otp_meta = issue_otp(
-                mobile_number,
+                email,
                 requested_ip=_get_client_ip(request),
             )
         except OTPError as exc:
@@ -61,11 +61,11 @@ class RequestOTPAPIView(APIView):
             if exc.retry_after:
                 payload['retry_after'] = exc.retry_after
             return Response(payload, status=exc.status_code, headers=headers)
-        except SMSDeliveryError:
+        except EmailDeliveryError:
             return Response(
                 {
                     'detail': (
-                        'OTP delivery service is currently unavailable. '
+                        'OTP email delivery service is currently unavailable. '
                         'Please try again later.'
                     )
                 },
@@ -74,7 +74,7 @@ class RequestOTPAPIView(APIView):
 
         return Response(
             {
-                'detail': 'If this mobile number is valid, an OTP has been sent.',
+                'detail': 'If this email address is valid, an OTP has been sent.',
                 'cooldown_seconds': otp_meta['cooldown_seconds'],
                 'expires_in_seconds': otp_meta['expires_in_seconds'],
             },
@@ -91,12 +91,12 @@ class VerifyOTPAPIView(APIView):
         serializer = VerifyOTPSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        mobile_number = serializer.validated_data['mobile_number']
+        email = serializer.validated_data['email']
         otp_code = serializer.validated_data['otp']
 
         try:
             customer, is_new_customer = verify_otp_and_login_customer(
-                mobile_number,
+                email,
                 otp_code,
             )
         except OTPError as exc:

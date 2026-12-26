@@ -8,7 +8,6 @@ venv/
 # Secrets & Environment
 .env
 .env.*
-!.env.example
 
 # Django local runtime
 db.sqlite3

@@ -473,3 +473,142 @@ class CustomerAuthAPITests(APITestCase):
         # Historical guest order remains untouched
         guest_order.refresh_from_db()
         self.assertIsNone(guest_order.customer)
+
+    def test_profile_name_and_mobile_update_in_my_account(self):
+        _, otp_code = self._request_otp_and_capture('profile@gmail.com')
+        self.client.post(
+            self.verify_otp_url,
+            {'email': 'profile@gmail.com', 'otp': otp_code},
+            format='json',
+        )
+
+        patch_res = self.client.patch(
+            self.me_url,
+            {
+                'name': '  Syed   Farhan  ',
+                'mobile_number': '+91 98765-43210',
+                'email': 'ignored@gmail.com',
+            },
+            format='json',
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_res.data['name'], 'Syed Farhan')
+        self.assertEqual(patch_res.data['mobile_number'], '9876543210')
+        self.assertEqual(patch_res.data['email'], 'profile@gmail.com')
+
+        # Clearing mobile & updating name keeps email intact
+        clear_res = self.client.patch(
+            self.me_url,
+            {'name': 'Farhan Ahmed', 'mobile_number': ''},
+            format='json',
+        )
+        self.assertEqual(clear_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(clear_res.data['name'], 'Farhan Ahmed')
+        self.assertEqual(clear_res.data['mobile_number'], '')
+        self.assertEqual(clear_res.data['email'], 'profile@gmail.com')
+
+    def test_authenticated_otp_verified_email_change_and_security_checks(self):
+        change_request_url = reverse('auth-email-change-request')
+        change_verify_url = reverse('auth-email-change-verify')
+
+        # 1. Unauthenticated requests rejected
+        self.assertEqual(
+            self.client.post(change_request_url, {'email': 'new@gmail.com'}, format='json').status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        self.assertEqual(
+            self.client.post(change_verify_url, {'email': 'new@gmail.com', 'otp': '123456'}, format='json').status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+        # Create another customer owning taken@gmail.com
+        Customer.get_or_create_for_email('taken@gmail.com')
+
+        # Log in as primary@gmail.com
+        _, login_otp = self._request_otp_and_capture('primary@gmail.com')
+        self.client.post(
+            self.verify_otp_url,
+            {'email': 'primary@gmail.com', 'otp': login_otp},
+            format='json',
+        )
+
+        # 2. Same email or email belonging to another account rejected cleanly
+        same_res = self.client.post(
+            change_request_url,
+            {'email': 'PRIMARY@gmail.com'},
+            format='json',
+        )
+        self.assertEqual(same_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        taken_res = self.client.post(
+            change_request_url,
+            {'email': 'taken@gmail.com'},
+            format='json',
+        )
+        self.assertEqual(taken_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 3. Request OTP to new email address
+        before_len = len(InMemoryEmailOTPProvider.outbox)
+        req_res = self.client.post(
+            change_request_url,
+            {'email': 'updated.user@gmail.com'},
+            format='json',
+        )
+        self.assertEqual(req_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(InMemoryEmailOTPProvider.outbox), before_len + 1)
+        new_email_otp = InMemoryEmailOTPProvider.outbox[-1]['otp_code']
+
+        # Wrong OTP does not change customer email
+        wrong_otp = '000000' if new_email_otp != '000000' else '111111'
+        bad_verify = self.client.post(
+            change_verify_url,
+            {'email': 'updated.user@gmail.com', 'otp': wrong_otp},
+            format='json',
+        )
+        self.assertEqual(bad_verify.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.client.get(self.me_url).data['email'], 'primary@gmail.com')
+
+        # 4. Valid OTP updates email on Customer + User without creating duplicate customer
+        ok_verify = self.client.post(
+            change_verify_url,
+            {'email': 'UPDATED.USER@GMAIL.COM', 'otp': new_email_otp},
+            format='json',
+        )
+        self.assertEqual(ok_verify.status_code, status.HTTP_200_OK)
+        self.assertEqual(ok_verify.data['customer']['email'], 'updated.user@gmail.com')
+        self.assertEqual(Customer.objects.filter(email='primary@gmail.com').count(), 0)
+        self.assertEqual(Customer.objects.filter(email='updated.user@gmail.com').count(), 1)
+        self.assertEqual(Customer.objects.count(), 2)
+
+        # OTP cannot be replayed after email change
+        replay_res = self.client.post(
+            change_verify_url,
+            {'email': 'updated.user@gmail.com', 'otp': new_email_otp},
+            format='json',
+        )
+        self.assertEqual(replay_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_csrf_protection_enforced_on_email_change_endpoints(self):
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        _, otp_code = self._request_otp_and_capture('csrfemail@gmail.com')
+        csrf_client.post(
+            self.verify_otp_url,
+            {'email': 'csrfemail@gmail.com', 'otp': otp_code},
+            format='json',
+        )
+
+        no_csrf = csrf_client.post(
+            reverse('auth-email-change-request'),
+            {'email': 'csrfnext@gmail.com'},
+            format='json',
+        )
+        self.assertEqual(no_csrf.status_code, status.HTTP_403_FORBIDDEN)
+
+        csrf_token = csrf_client.get(self.csrf_url).data['csrfToken']
+        with_csrf = csrf_client.post(
+            reverse('auth-email-change-request'),
+            {'email': 'csrfnext@gmail.com'},
+            format='json',
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(with_csrf.status_code, status.HTTP_200_OK)

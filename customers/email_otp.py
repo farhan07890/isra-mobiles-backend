@@ -18,18 +18,30 @@ class EmailProviderNotConfiguredError(EmailDeliveryError):
 
 
 class BaseEmailOTPProvider:
+    def send_email(self, *, to: str, subject: str, text: str, html: str = '', metadata=None) -> None:
+        raise NotImplementedError
+
     def send_otp(self, email: str, otp_code: str, expiry_minutes: int) -> None:
         raise NotImplementedError
 
 
 class ConsoleEmailOTPProvider(BaseEmailOTPProvider):
-    """Development-only OTP delivery backend printing Email OTPs to the server console."""
+    """Development-only backend printing Email OTPs and order emails to the console."""
 
-    def send_otp(self, email: str, otp_code: str, expiry_minutes: int) -> None:
+    def _require_debug(self):
         if not settings.DEBUG:
             raise EmailProviderNotConfiguredError(
-                'Console OTP delivery cannot be used when DEBUG is False.'
+                'Console email delivery cannot be used when DEBUG is False.'
             )
+
+    def send_email(self, *, to: str, subject: str, text: str, html: str = '', metadata=None) -> None:
+        self._require_debug()
+        message = f'[ISRA MOBILES DEV EMAIL] To: {to} | Subject: {subject}\n{text}'
+        print(message, flush=True)
+        logger.info(message)
+
+    def send_otp(self, email: str, otp_code: str, expiry_minutes: int) -> None:
+        self._require_debug()
         message = (
             f'[ISRA MOBILES DEV EMAIL OTP] {email} -> {otp_code} '
             f'(expires in {expiry_minutes} minutes)'
@@ -39,20 +51,44 @@ class ConsoleEmailOTPProvider(BaseEmailOTPProvider):
 
 
 class InMemoryEmailOTPProvider(BaseEmailOTPProvider):
-    """Test-only backend capturing issued Email OTP messages in memory."""
+    """Test-only backend capturing issued OTPs and transactional emails in memory."""
 
     outbox = []
 
+    def send_email(self, *, to: str, subject: str, text: str, html: str = '', metadata=None) -> None:
+        entry = {
+            'to': to,
+            'email': to,
+            'subject': subject,
+            'text': text,
+            'html': html,
+        }
+        if isinstance(metadata, dict):
+            entry.update(metadata)
+        self.outbox.append(entry)
+
     def send_otp(self, email: str, otp_code: str, expiry_minutes: int) -> None:
-        self.outbox.append({
-            'email': email,
-            'otp_code': otp_code,
-            'expiry_minutes': expiry_minutes,
-        })
+        self.send_email(
+            to=email,
+            subject='ISRA MOBILES — Your Verification Code',
+            text=(
+                f'Your ISRA MOBILES verification code is {otp_code}. '
+                f'It expires in {expiry_minutes} minutes.'
+            ),
+            metadata={
+                'otp_code': otp_code,
+                'expiry_minutes': expiry_minutes,
+            },
+        )
 
 
 class UnconfiguredProductionEmailOTPProvider(BaseEmailOTPProvider):
-    """Fail-safe guard used in production until Email OTP webhook settings exist."""
+    """Fail-safe guard used in production until Email webhook settings exist."""
+
+    def send_email(self, *, to: str, subject: str, text: str, html: str = '', metadata=None) -> None:
+        raise EmailProviderNotConfiguredError(
+            'No production Email delivery backend is configured.'
+        )
 
     def send_otp(self, email: str, otp_code: str, expiry_minutes: int) -> None:
         raise EmailProviderNotConfiguredError(
@@ -62,8 +98,8 @@ class UnconfiguredProductionEmailOTPProvider(BaseEmailOTPProvider):
 
 class GoogleAppsScriptEmailOTPProvider(BaseEmailOTPProvider):
     """
-    Delivers OTP emails over HTTPS port 443 via a user-owned Google Apps Script Web App
-    using Gmail (`MailApp.sendEmail`)—free forever without SMTP ports or custom domains.
+    Delivers OTP and order emails over HTTPS port 443 via a user-owned Google Apps Script
+    Web App using Gmail (`MailApp.sendEmail`) without SMTP ports or paid providers.
     """
 
     def __init__(self, webhook_url='', secret='', timeout_seconds=12):
@@ -79,12 +115,54 @@ class GoogleAppsScriptEmailOTPProvider(BaseEmailOTPProvider):
         ).strip()
         self.timeout_seconds = timeout_seconds
 
-    def send_otp(self, email: str, otp_code: str, expiry_minutes: int) -> None:
+    def _post_json(self, payload: dict) -> None:
         if not self.webhook_url or not self.secret:
             raise EmailProviderNotConfiguredError(
-                'Google Apps Script OTP webhook URL or secret is not configured.'
+                'Google Apps Script webhook URL or secret is not configured.'
             )
 
+        request_obj = urllib.request.Request(
+            self.webhook_url,
+            data=json.dumps(payload).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+
+        try:
+            with urllib.request.urlopen(request_obj, timeout=self.timeout_seconds) as response:
+                status_code = getattr(response, 'status', 200)
+                raw_body = response.read().decode('utf-8', errors='replace')
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+            logger.error('Apps Script email webhook network failure: %s', exc)
+            raise EmailDeliveryError('Unable to reach email delivery service.') from exc
+
+        if status_code >= 400:
+            logger.error('Apps Script email webhook returned HTTP %s', status_code)
+            raise EmailDeliveryError('Email delivery service rejected the request.')
+
+        try:
+            parsed = json.loads(raw_body)
+        except (TypeError, ValueError) as exc:
+            logger.error('Apps Script email webhook returned invalid JSON.')
+            raise EmailDeliveryError('Unexpected response from email delivery service.') from exc
+
+        if not isinstance(parsed, dict) or parsed.get('status') != 'success':
+            err_msg = (parsed or {}).get('message') if isinstance(parsed, dict) else 'Delivery failed'
+            logger.error('Apps Script email webhook failed: %s', err_msg)
+            raise EmailDeliveryError('Email delivery service could not send the message.')
+
+    def send_email(self, *, to: str, subject: str, text: str, html: str = '', metadata=None) -> None:
+        payload = {
+            'secret': self.secret,
+            'to': str(to or '').strip(),
+            'subject': str(subject or '').strip(),
+            'text': str(text or ''),
+        }
+        if html:
+            payload['html'] = str(html)
+        self._post_json(payload)
+
+    def send_otp(self, email: str, otp_code: str, expiry_minutes: int) -> None:
         payload = {
             'secret': self.secret,
             'to': email,
@@ -105,36 +183,7 @@ class GoogleAppsScriptEmailOTPProvider(BaseEmailOTPProvider):
                 '</div>'
             ),
         }
-
-        request_obj = urllib.request.Request(
-            self.webhook_url,
-            data=json.dumps(payload).encode('utf-8'),
-            headers={'Content-Type': 'application/json'},
-            method='POST',
-        )
-
-        try:
-            with urllib.request.urlopen(request_obj, timeout=self.timeout_seconds) as response:
-                status_code = getattr(response, 'status', 200)
-                raw_body = response.read().decode('utf-8', errors='replace')
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
-            logger.error('Apps Script OTP webhook network failure: %s', exc)
-            raise EmailDeliveryError('Unable to reach OTP email service.') from exc
-
-        if status_code >= 400:
-            logger.error('Apps Script OTP webhook returned HTTP %s', status_code)
-            raise EmailDeliveryError('OTP email service rejected the request.')
-
-        try:
-            parsed = json.loads(raw_body)
-        except (TypeError, ValueError) as exc:
-            logger.error('Apps Script OTP webhook returned invalid JSON.')
-            raise EmailDeliveryError('Unexpected response from OTP email service.') from exc
-
-        if not isinstance(parsed, dict) or parsed.get('status') != 'success':
-            err_msg = (parsed or {}).get('message') if isinstance(parsed, dict) else 'Delivery failed'
-            logger.error('Apps Script OTP webhook failed: %s', err_msg)
-            raise EmailDeliveryError('OTP email service could not send the code.')
+        self._post_json(payload)
 
 
 def get_email_otp_provider() -> BaseEmailOTPProvider:
@@ -169,7 +218,7 @@ def get_email_otp_provider() -> BaseEmailOTPProvider:
     if normalized == 'console':
         if not settings.DEBUG:
             raise EmailProviderNotConfiguredError(
-                'Console OTP delivery is disabled in production (DEBUG=False).'
+                'Console email delivery is disabled in production (DEBUG=False).'
             )
         return ConsoleEmailOTPProvider()
 
@@ -189,12 +238,12 @@ def get_email_otp_provider() -> BaseEmailOTPProvider:
         provider_cls = import_string(backend)
     except ImportError as exc:
         raise EmailProviderNotConfiguredError(
-            f'Configured Email OTP provider "{backend}" could not be imported.'
+            f'Configured Email provider "{backend}" could not be imported.'
         ) from exc
 
     if not isinstance(provider_cls, type) or not issubclass(provider_cls, BaseEmailOTPProvider):
         raise EmailProviderNotConfiguredError(
-            f'Configured Email OTP provider "{backend}" must inherit from BaseEmailOTPProvider.'
+            f'Configured Email provider "{backend}" must inherit from BaseEmailOTPProvider.'
         )
 
     return provider_cls()

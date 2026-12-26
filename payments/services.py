@@ -11,6 +11,7 @@ from notifications.services import (
     notify_payment_captured,
     notify_payment_failed,
 )
+from orders.emails import send_order_emails
 from orders.lifecycle import transition_order_status
 from orders.models import Order, OrderStatusHistory
 from .gateway import (
@@ -155,6 +156,12 @@ def _mark_payment_captured(
         order.payment_status = Order.PaymentStatus.PAID
         order.save(update_fields=['payment_status', 'updated_at'])
         notify_payment_captured(order)
+        transaction.on_commit(
+            lambda order_id=order.id: send_order_emails(
+                order_id,
+                event='payment_captured',
+            )
+        )
 
 
 def _mark_attempt_needs_recovery(

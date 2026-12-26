@@ -14,6 +14,7 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 from catalogue.models import Brand, Category, Product, ProductVariant
+from customers.email_otp import InMemoryEmailOTPProvider
 from customers.models import Customer
 from inventory.models import Inventory
 from orders.admin import OrderAdminForm
@@ -611,3 +612,83 @@ class RazorpayPaymentTests(APITestCase):
         self.assertFalse(wh_admin.has_add_permission(request))
         self.assertFalse(wh_admin.has_change_permission(request))
         self.assertFalse(wh_admin.has_delete_permission(request))
+
+    @override_settings(
+        EMAIL_OTP_DELIVERY_BACKEND='in_memory',
+        SHOP_OWNER_EMAIL='owner@isramobiles.test',
+    )
+    def test_online_payment_capture_emails_customer_and_owner_once(self):
+        InMemoryEmailOTPProvider.outbox.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            order_data = self._create_online_order(authenticated_customer=None)
+        # Unpaid online order does not prematurely send confirmation emails
+        self.assertEqual(len(InMemoryEmailOTPProvider.outbox), 0)
+
+        order_number = order_data['order_number']
+        guest_token = order_data['guest_access_token']
+
+        with patch.object(
+            RazorpayGateway,
+            'create_gateway_order',
+            return_value={'id': 'order_RzpMail1', 'amount': 2500000, 'currency': 'INR'},
+        ):
+            self.client.post(
+                self.payment_create_url,
+                {'order_number': order_number},
+                HTTP_X_ORDER_ACCESS_TOKEN=guest_token,
+                format='json',
+            )
+
+        sig = compute_checkout_signature(
+            'order_RzpMail1',
+            'pay_Mail1',
+            TEST_RAZORPAY_SETTINGS['RAZORPAY_KEY_SECRET'],
+        )
+        with (
+            patch.object(
+                RazorpayGateway,
+                'fetch_payment',
+                return_value={
+                    'id': 'pay_Mail1',
+                    'order_id': 'order_RzpMail1',
+                    'amount': 2500000,
+                    'currency': 'INR',
+                    'status': 'captured',
+                },
+            ),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            verify_res = self.client.post(
+                self.payment_verify_url,
+                {
+                    'order_number': order_number,
+                    'razorpay_order_id': 'order_RzpMail1',
+                    'razorpay_payment_id': 'pay_Mail1',
+                    'razorpay_signature': sig,
+                },
+                HTTP_X_ORDER_ACCESS_TOKEN=guest_token,
+                format='json',
+            )
+            self.assertEqual(verify_res.status_code, status.HTTP_200_OK)
+
+            # Duplicate verify & webhook replay must not send extra emails
+            self.client.post(
+                self.payment_verify_url,
+                {
+                    'order_number': order_number,
+                    'razorpay_order_id': 'order_RzpMail1',
+                    'razorpay_payment_id': 'pay_Mail1',
+                    'razorpay_signature': sig,
+                },
+                HTTP_X_ORDER_ACCESS_TOKEN=guest_token,
+                format='json',
+            )
+
+        self.assertEqual(len(InMemoryEmailOTPProvider.outbox), 2)
+        self.assertEqual(
+            [mail['to'] for mail in InMemoryEmailOTPProvider.outbox],
+            ['amina@example.com', 'owner@isramobiles.test'],
+        )
+        for mail in InMemoryEmailOTPProvider.outbox:
+            self.assertIn(order_number, mail['subject'] + mail['text'])
+            self.assertIn('Paid', mail['text'])

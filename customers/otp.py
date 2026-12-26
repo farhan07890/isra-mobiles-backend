@@ -126,7 +126,7 @@ def issue_otp(email, requested_ip=None):
     }
 
 
-def verify_otp_and_login_customer(email, raw_otp):
+def _consume_verified_email_otp(email, raw_otp, on_verified):
     normalized_email = str(email or '').strip().lower()
     cfg = _get_otp_settings()
     otp_code = str(raw_otp or '').strip()
@@ -150,8 +150,7 @@ def verify_otp_and_login_customer(email, raw_otp):
         )
 
     failure_error = None
-    customer = None
-    created = False
+    outcome = None
 
     with transaction.atomic():
         otp_record = (
@@ -203,15 +202,73 @@ def verify_otp_and_login_customer(email, raw_otp):
             otp_record.is_used = True
             otp_record.used_at = now
             otp_record.save(update_fields=['is_used', 'used_at'])
-
-            customer, created = Customer.get_or_create_for_email(normalized_email)
-            if not customer.is_active or not customer.user.is_active:
-                failure_error = OTPVerificationError(
-                    'This customer account is inactive.',
-                    status_code=403,
-                )
+            outcome, failure_error = on_verified(normalized_email)
 
     if failure_error is not None:
         raise failure_error
 
-    return customer, created
+    return outcome
+
+
+def verify_otp_and_login_customer(email, raw_otp):
+    def _login_verified_email(normalized_email):
+        customer, created = Customer.get_or_create_for_email(normalized_email)
+        if not customer.is_active or not customer.user.is_active:
+            return None, OTPVerificationError(
+                'This customer account is inactive.',
+                status_code=403,
+            )
+        return (customer, created), None
+
+    return _consume_verified_email_otp(email, raw_otp, _login_verified_email)
+
+
+def request_email_change_otp(customer, new_email, requested_ip=None):
+    normalized_email = str(new_email or '').strip().lower()
+    if customer.email and customer.email.strip().lower() == normalized_email:
+        raise OTPError(
+            'Enter a different email address from your current one.',
+            status_code=400,
+        )
+
+    if Customer.objects.filter(email__iexact=normalized_email).exclude(pk=customer.pk).exists():
+        raise OTPError(
+            'This email address is already registered to another account.',
+            status_code=400,
+        )
+
+    return issue_otp(normalized_email, requested_ip=requested_ip)
+
+
+def verify_and_update_customer_email(customer, new_email, raw_otp):
+    def _apply_verified_email(normalized_email):
+        locked_customer = (
+            Customer.objects
+            .select_for_update()
+            .select_related('user')
+            .get(pk=customer.pk)
+        )
+        if not locked_customer.is_active or not locked_customer.user.is_active:
+            return None, OTPVerificationError(
+                'This customer account is inactive.',
+                status_code=403,
+            )
+
+        if (
+            Customer.objects
+            .filter(email__iexact=normalized_email)
+            .exclude(pk=locked_customer.pk)
+            .exists()
+        ):
+            return None, OTPVerificationError(
+                'This email address is already registered to another account.',
+                status_code=400,
+            )
+
+        locked_customer.email = normalized_email
+        locked_customer.save(update_fields=['email', 'updated_at'])
+        locked_customer.user.email = normalized_email
+        locked_customer.user.save(update_fields=['email'])
+        return locked_customer, None
+
+    return _consume_verified_email_otp(new_email, raw_otp, _apply_verified_email)

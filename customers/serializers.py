@@ -1,3 +1,4 @@
+from django.db import transaction
 from rest_framework import serializers
 from core.validators import normalize_indian_mobile
 from .models import Customer
@@ -70,6 +71,13 @@ class CustomerSerializer(serializers.ModelSerializer):
 
 
 class CustomerProfileUpdateSerializer(serializers.ModelSerializer):
+    name = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=150,
+        write_only=True,
+    )
     mobile_number = serializers.CharField(
         required=False,
         allow_blank=True,
@@ -79,7 +87,10 @@ class CustomerProfileUpdateSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Customer
-        fields = ['mobile_number']
+        fields = ['name', 'mobile_number']
+
+    def validate_name(self, value):
+        return ' '.join(str(value or '').split())
 
     def validate_mobile_number(self, value):
         cleaned = str(value or '').strip()
@@ -88,7 +99,13 @@ class CustomerProfileUpdateSerializer(serializers.ModelSerializer):
         return normalize_indian_mobile(cleaned)
 
     def update(self, instance, validated_data):
-        if 'mobile_number' in validated_data:
-            instance.mobile_number = validated_data['mobile_number']
-            instance.save(update_fields=['mobile_number', 'updated_at'])
+        with transaction.atomic():
+            if 'name' in validated_data:
+                instance.user.first_name = validated_data['name']
+                instance.user.last_name = ''
+                instance.user.save(update_fields=['first_name', 'last_name'])
+
+            if 'mobile_number' in validated_data:
+                instance.mobile_number = validated_data['mobile_number']
+                instance.save(update_fields=['mobile_number', 'updated_at'])
         return instance

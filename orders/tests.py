@@ -1,12 +1,15 @@
+from datetime import date, time, timedelta
 from decimal import Decimal
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.test import RequestFactory, override_settings
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 from catalogue.models import Brand, Category, Product, ProductVariant
+from customers.email_otp import InMemoryEmailOTPProvider
 from customers.models import Customer
 from inventory.models import Inventory
 from .admin import OrderAdmin, OrderAdminForm
@@ -723,3 +726,131 @@ class OrderLifecycleAndTrackingTests(APITestCase):
         self.assertEqual(entry.changed_by, self.admin_user)
         self.assertEqual(entry.note, 'Confirmed at store desk.')
         self.assertTrue(entry.is_customer_visible)
+
+
+class StorePickupScheduleAndOrderEmailTests(APITestCase):
+    def setUp(self):
+        InMemoryEmailOTPProvider.outbox.clear()
+        self.category = Category.objects.create(name='Accessories', slug='accessories')
+        self.brand = Brand.objects.create(name='MI', slug='mi')
+        self.product = Product.objects.create(
+            name='MI Wireless Headphones',
+            slug='mi-wireless-headphones',
+            category=self.category,
+            brand=self.brand,
+        )
+        self.variant = ProductVariant.objects.create(
+            product=self.product,
+            sku='MI-HP-BLK',
+            attributes={'colour': 'Black'},
+            price=Decimal('999.00'),
+            is_active=True,
+        )
+        Inventory.objects.create(
+            variant=self.variant,
+            on_hand_stock=10,
+            low_stock_threshold=2,
+            is_configured=True,
+        )
+        self.order_create_url = reverse('order-create')
+
+    def test_store_pickup_saves_schedule_note_and_rejects_past_date(self):
+        yesterday = (timezone.localdate() - timedelta(days=1)).isoformat()
+        tomorrow = timezone.localdate() + timedelta(days=1)
+
+        bad_res = self.client.post(
+            self.order_create_url,
+            {
+                'customer_name': 'Amina Khan',
+                'customer_mobile': '9876543210',
+                'fulfilment_method': 'store_pickup',
+                'pickup_date': yesterday,
+                'pickup_time': '14:30',
+                'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+            },
+            format='json',
+        )
+        self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('pickup_date', bad_res.data)
+
+        ok_res = self.client.post(
+            self.order_create_url,
+            {
+                'customer_name': 'Amina Khan',
+                'customer_mobile': '9876543210',
+                'customer_email': 'amina@gmail.com',
+                'fulfilment_method': 'store_pickup',
+                'pickup_date': tomorrow.isoformat(),
+                'pickup_time': '15:30',
+                'pickup_note': 'Will inspect headphones before leaving.',
+                'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+            },
+            format='json',
+        )
+        self.assertEqual(ok_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(ok_res.data['pickup_date'], tomorrow.isoformat())
+        self.assertEqual(ok_res.data['pickup_time'], '15:30:00')
+        self.assertEqual(ok_res.data['pickup_note'], 'Will inspect headphones before leaving.')
+
+        order = Order.objects.get(order_number=ok_res.data['order_number'])
+        self.assertEqual(order.pickup_date, tomorrow)
+        self.assertEqual(order.pickup_time, time(15, 30))
+        self.assertEqual(order.pickup_note, 'Will inspect headphones before leaving.')
+
+    @override_settings(
+        EMAIL_OTP_DELIVERY_BACKEND='in_memory',
+        SHOP_OWNER_EMAIL='owner@isramobiles.test',
+    )
+    def test_store_pickup_order_sends_emails_to_customer_and_shop_owner(self):
+        tomorrow = timezone.localdate() + timedelta(days=1)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                self.order_create_url,
+                {
+                    'customer_name': 'Farhan Ahmed',
+                    'customer_mobile': '9876543210',
+                    'customer_email': 'customer@gmail.com',
+                    'fulfilment_method': 'store_pickup',
+                    'pickup_date': tomorrow.isoformat(),
+                    'pickup_time': '16:45',
+                    'pickup_note': 'Coming around 4:45 PM',
+                    'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+                },
+                format='json',
+            )
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(len(InMemoryEmailOTPProvider.outbox), 2)
+
+        recipients = [entry['to'] for entry in InMemoryEmailOTPProvider.outbox]
+        self.assertEqual(recipients, ['customer@gmail.com', 'owner@isramobiles.test'])
+        for mail in InMemoryEmailOTPProvider.outbox:
+            self.assertIn(res.data['order_number'], mail['subject'] + mail['text'])
+            self.assertIn('Coming around 4:45 PM', mail['text'])
+            self.assertIn('04:45 PM', mail['text'])
+
+    @override_settings(
+        DEBUG=False,
+        EMAIL_OTP_DELIVERY_BACKEND='',
+        GOOGLE_APPS_SCRIPT_OTP_URL='',
+        GOOGLE_APPS_SCRIPT_OTP_SECRET='',
+        SHOP_OWNER_EMAIL='owner@isramobiles.test',
+    )
+    def test_email_provider_failure_never_blocks_order_placement(self):
+        tomorrow = timezone.localdate() + timedelta(days=1)
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                self.order_create_url,
+                {
+                    'customer_name': 'Safe Order User',
+                    'customer_mobile': '9876543210',
+                    'customer_email': 'safe@gmail.com',
+                    'fulfilment_method': 'store_pickup',
+                    'pickup_date': tomorrow.isoformat(),
+                    'pickup_time': '11:00',
+                    'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+                },
+                format='json',
+            )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)

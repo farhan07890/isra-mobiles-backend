@@ -69,6 +69,9 @@ class Order(models.Model):
         choices=FulfilmentMethod.choices,
     )
     pickup_location = models.TextField(blank=True)
+    pickup_date = models.DateField(null=True, blank=True)
+    pickup_time = models.TimeField(null=True, blank=True)
+    pickup_note = models.TextField(blank=True)
 
     building_details = models.CharField(max_length=200, blank=True)
     street_locality = models.CharField(max_length=200, blank=True)

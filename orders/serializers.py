@@ -9,6 +9,7 @@ from catalogue.models import ProductVariant
 from core.validators import normalize_indian_mobile, validate_indian_pin_code
 from inventory.services import reserve_stock_for_order
 from payments.gateway import is_razorpay_configured
+from .emails import send_order_emails
 from .models import Order, OrderItem, OrderStatusHistory
 
 
@@ -81,6 +82,9 @@ class OrderSerializer(serializers.ModelSerializer):
             'fulfilment_method',
             'fulfilment_method_display',
             'pickup_location',
+            'pickup_date',
+            'pickup_time',
+            'pickup_note',
             'building_details',
             'street_locality',
             'area',
@@ -163,6 +167,8 @@ class MyOrderListSerializer(serializers.ModelSerializer):
             'payment_method_display',
             'fulfilment_method',
             'fulfilment_method_display',
+            'pickup_date',
+            'pickup_time',
             'total',
             'item_count',
             'item_summary',
@@ -243,6 +249,9 @@ class MyOrderDetailSerializer(serializers.ModelSerializer):
             'fulfilment_method',
             'fulfilment_method_display',
             'pickup_location',
+            'pickup_date',
+            'pickup_time',
+            'pickup_note',
             'building_details',
             'street_locality',
             'area',
@@ -328,6 +337,22 @@ class OrderCreateSerializer(serializers.Serializer):
         allow_blank=True,
         default='',
     )
+    pickup_date = serializers.DateField(
+        required=False,
+        allow_null=True,
+        default=None,
+    )
+    pickup_time = serializers.TimeField(
+        required=False,
+        allow_null=True,
+        default=None,
+    )
+    pickup_note = serializers.CharField(
+        max_length=500,
+        required=False,
+        allow_blank=True,
+        default='',
+    )
 
     items = OrderItemInputSerializer(many=True, allow_empty=False)
 
@@ -381,6 +406,9 @@ class OrderCreateSerializer(serializers.Serializer):
                 'delivery_instructions',
                 '',
             ).strip()
+            attrs['pickup_date'] = None
+            attrs['pickup_time'] = None
+            attrs['pickup_note'] = ''
         else:
             for field_name in (
                 'building_details',
@@ -392,6 +420,12 @@ class OrderCreateSerializer(serializers.Serializer):
                 'delivery_instructions',
             ):
                 attrs[field_name] = ''
+
+            pickup_date = attrs.get('pickup_date')
+            if pickup_date is not None and pickup_date < timezone.localdate():
+                errors['pickup_date'] = 'Pickup / store visit date cannot be in the past.'
+
+            attrs['pickup_note'] = (attrs.get('pickup_note') or '').strip()
 
         if errors:
             raise serializers.ValidationError(errors)
@@ -529,6 +563,9 @@ class OrderCreateSerializer(serializers.Serializer):
                 customer_email=validated_data['customer_email'],
                 fulfilment_method=fulfilment_method,
                 pickup_location=pickup_location,
+                pickup_date=validated_data['pickup_date'],
+                pickup_time=validated_data['pickup_time'],
+                pickup_note=validated_data['pickup_note'],
                 building_details=validated_data['building_details'],
                 street_locality=validated_data['street_locality'],
                 area=validated_data['area'],
@@ -577,5 +614,13 @@ class OrderCreateSerializer(serializers.Serializer):
                 note='Order placed.',
                 is_customer_visible=True,
             )
+
+            if payment_method == Order.PaymentMethod.PAY_ON_DELIVERY:
+                transaction.on_commit(
+                    lambda order_id=order.id: send_order_emails(
+                        order_id,
+                        event='order_placed',
+                    )
+                )
 
         return order

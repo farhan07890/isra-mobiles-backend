@@ -7,7 +7,13 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .email_otp import EmailDeliveryError
-from .otp import OTPError, issue_otp, verify_otp_and_login_customer
+from .otp import (
+    OTPError,
+    issue_otp,
+    request_email_change_otp,
+    verify_and_update_customer_email,
+    verify_otp_and_login_customer,
+)
 from .security import (
     CustomerSessionAuthentication,
     IsActiveCustomer,
@@ -28,6 +34,28 @@ def _get_client_ip(request):
     if forwarded_for:
         return forwarded_for.split(',')[0].strip()
     return request.META.get('REMOTE_ADDR')
+
+
+def _otp_error_response(exc):
+    headers = {}
+    if exc.retry_after:
+        headers['Retry-After'] = str(exc.retry_after)
+    payload = {'detail': exc.message}
+    if exc.retry_after:
+        payload['retry_after'] = exc.retry_after
+    return Response(payload, status=exc.status_code, headers=headers)
+
+
+def _email_unavailable_response():
+    return Response(
+        {
+            'detail': (
+                'OTP email delivery service is currently unavailable. '
+                'Please try again later.'
+            )
+        },
+        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
 
 
 @method_decorator(ensure_csrf_cookie, name='dispatch')
@@ -54,23 +82,9 @@ class RequestOTPAPIView(APIView):
                 requested_ip=_get_client_ip(request),
             )
         except OTPError as exc:
-            headers = {}
-            if exc.retry_after:
-                headers['Retry-After'] = str(exc.retry_after)
-            payload = {'detail': exc.message}
-            if exc.retry_after:
-                payload['retry_after'] = exc.retry_after
-            return Response(payload, status=exc.status_code, headers=headers)
+            return _otp_error_response(exc)
         except EmailDeliveryError:
-            return Response(
-                {
-                    'detail': (
-                        'OTP email delivery service is currently unavailable. '
-                        'Please try again later.'
-                    )
-                },
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
+            return _email_unavailable_response()
 
         return Response(
             {
@@ -100,14 +114,7 @@ class VerifyOTPAPIView(APIView):
                 otp_code,
             )
         except OTPError as exc:
-            headers = {}
-            if exc.retry_after:
-                headers['Retry-After'] = str(exc.retry_after)
-            return Response(
-                {'detail': exc.message},
-                status=exc.status_code,
-                headers=headers,
-            )
+            return _otp_error_response(exc)
 
         login(
             request,
@@ -157,5 +164,67 @@ class CurrentCustomerAPIView(APIView):
         updated_customer = serializer.save()
         return Response(
             CustomerSerializer(updated_customer).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class EmailChangeRequestOTPAPIView(APIView):
+    authentication_classes = [CustomerSessionAuthentication]
+    permission_classes = [IsActiveCustomer]
+    throttle_classes = [OTPRequestRateThrottle]
+
+    def post(self, request):
+        customer = get_authenticated_customer(request)
+        serializer = RequestOTPSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        new_email = serializer.validated_data['email']
+
+        try:
+            otp_meta = request_email_change_otp(
+                customer,
+                new_email,
+                requested_ip=_get_client_ip(request),
+            )
+        except OTPError as exc:
+            return _otp_error_response(exc)
+        except EmailDeliveryError:
+            return _email_unavailable_response()
+
+        return Response(
+            {
+                'detail': 'Verification code sent to your new email address.',
+                'cooldown_seconds': otp_meta['cooldown_seconds'],
+                'expires_in_seconds': otp_meta['expires_in_seconds'],
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class EmailChangeVerifyOTPAPIView(APIView):
+    authentication_classes = [CustomerSessionAuthentication]
+    permission_classes = [IsActiveCustomer]
+    throttle_classes = [OTPVerifyRateThrottle]
+
+    def post(self, request):
+        customer = get_authenticated_customer(request)
+        serializer = VerifyOTPSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        new_email = serializer.validated_data['email']
+        otp_code = serializer.validated_data['otp']
+
+        try:
+            updated_customer = verify_and_update_customer_email(
+                customer,
+                new_email,
+                otp_code,
+            )
+        except OTPError as exc:
+            return _otp_error_response(exc)
+
+        return Response(
+            {
+                'detail': 'Email address verified and updated.',
+                'customer': CustomerSerializer(updated_customer).data,
+            },
             status=status.HTTP_200_OK,
         )

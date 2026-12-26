@@ -169,7 +169,14 @@ class OrderAdmin(admin.ModelAdmin):
         'total',
         'created_at',
     )
-    list_filter = ('order_status', 'payment_status', 'payment_method', 'fulfilment_method', 'created_at')
+    list_filter = (
+        'order_status',
+        'payment_status',
+        'payment_method',
+        'fulfilment_method',
+        'pickup_date',
+        'created_at',
+    )
     search_fields = ('order_number', 'customer_name', 'customer_mobile', 'customer_email')
     readonly_fields = (
         'order_number',
@@ -179,6 +186,9 @@ class OrderAdmin(admin.ModelAdmin):
         'customer_email',
         'fulfilment_method',
         'pickup_location',
+        'pickup_date',
+        'pickup_time',
+        'pickup_note',
         'subtotal',
         'delivery_charge',
         'total',
@@ -224,6 +234,9 @@ class OrderAdmin(admin.ModelAdmin):
                 'fields': (
                     'fulfilment_method',
                     'pickup_location',
+                    'pickup_date',
+                    'pickup_time',
+                    'pickup_note',
                     'building_details',
                     'street_locality',
                     'area',

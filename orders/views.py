@@ -42,11 +42,13 @@ class MyOrdersPagination(PageNumberPagination):
 @permission_classes([AllowAny])
 def checkout_config(request):
     pickup_location = getattr(settings, 'STORE_PICKUP_LOCATION', '')
+    pickup_map_url = getattr(settings, 'STORE_PICKUP_MAP_URL', '')
     delivery_charge = getattr(settings, 'DELIVERY_CHARGE', None)
     online_enabled = is_razorpay_configured()
 
     return Response({
         'store_pickup_location': pickup_location or None,
+        'store_pickup_map_url': pickup_map_url or None,
         'delivery_charge': (
             f'{delivery_charge:.2f}' if delivery_charge is not None else None
         ),

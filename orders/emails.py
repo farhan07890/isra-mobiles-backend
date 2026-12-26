@@ -65,6 +65,9 @@ def _build_fulfilment_lines(order):
         ]
         if (order.pickup_note or '').strip():
             lines.append(('Pickup Note', order.pickup_note.strip()))
+        map_url = (getattr(settings, 'STORE_PICKUP_MAP_URL', '') or '').strip()
+        if map_url:
+            lines.append(('Store Map (Google Maps)', map_url))
         return lines
 
     address_parts = [
@@ -87,9 +90,19 @@ def _render_order_html(*, eyebrow, heading, intro, order, detail_rows, items):
     safe_heading = html.escape(heading)
     safe_intro = html.escape(intro)
 
+    def _format_html_value(val):
+        raw = str(val or '')
+        if raw.startswith('https://') or raw.startswith('http://'):
+            safe_url = html.escape(raw, quote=True)
+            return (
+                f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer" '
+                'style="color:#0F5C4D;text-decoration:underline;">Open Store Location on Google Maps &#8599;</a>'
+            )
+        return html.escape(raw)
+
     rows_html = ''.join(
         f'<tr><td style="padding:8px 10px;border-bottom:1px solid #e6e2d8;color:#525552;font-size:13px;width:40%;">{html.escape(label)}</td>'
-        f'<td style="padding:8px 10px;border-bottom:1px solid #e6e2d8;color:#141615;font-size:13px;font-weight:600;">{html.escape(str(value))}</td></tr>'
+        f'<td style="padding:8px 10px;border-bottom:1px solid #e6e2d8;color:#141615;font-size:13px;font-weight:600;">{_format_html_value(value)}</td></tr>'
         for label, value in detail_rows
     )
 

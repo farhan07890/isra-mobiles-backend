@@ -307,6 +307,10 @@ def _parse_optional_decimal(raw_value):
 
 # Configurable store pickup & delivery settings (left unset until business details are confirmed)
 STORE_PICKUP_LOCATION = os.getenv('STORE_PICKUP_LOCATION', '').strip()
+STORE_PICKUP_MAP_URL = os.getenv(
+    'STORE_PICKUP_MAP_URL',
+    'https://maps.app.goo.gl/PguY9VrjvK2APnUy8?g_st=ac',
+).strip()
 SHOP_OWNER_EMAIL = os.getenv('SHOP_OWNER_EMAIL', '').strip()
 DELIVERY_CHARGE = _parse_optional_decimal(os.getenv('DELIVERY_CHARGE', '').strip())
 

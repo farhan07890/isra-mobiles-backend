@@ -829,6 +829,15 @@ class StorePickupScheduleAndOrderEmailTests(APITestCase):
             self.assertIn(res.data['order_number'], mail['subject'] + mail['text'])
             self.assertIn('Coming around 4:45 PM', mail['text'])
             self.assertIn('04:45 PM', mail['text'])
+            self.assertIn('maps.app.goo.gl/PguY9VrjvK2APnUy8', mail['text'])
+
+    def test_checkout_config_exposes_store_pickup_map_url(self):
+        cfg_res = self.client.get(reverse('orders-config'))
+        self.assertEqual(cfg_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            cfg_res.data['store_pickup_map_url'],
+            'https://maps.app.goo.gl/PguY9VrjvK2APnUy8?g_st=ac',
+        )
 
     @override_settings(
         DEBUG=False,

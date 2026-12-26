@@ -20,9 +20,9 @@ from rest_framework.test import APITestCase
 from catalogue.models import Brand, Category, Product, ProductVariant
 from customers.email_otp import InMemoryEmailOTPProvider
 from customers.models import Customer
-from inventory.models import Inventory
+from inventory.models import Inventory, InventoryMovement
 from notifications.models import Notification
-from orders.admin import OrderAdminForm
+from orders.admin import OrderAdmin, OrderAdminForm
 from orders.lifecycle import transition_order_status
 from orders.models import Order
 from .admin import (
@@ -49,11 +49,13 @@ from .models import (
 )
 from .security import PaymentCreateRateThrottle, PaymentManualUPIRateThrottle
 from .services import (
+    PaymentExpiredError,
     PaymentStateError,
     approve_manual_upi_payment,
     is_upi_qr_configured,
     normalize_upi_reference,
     reject_manual_upi_payment,
+    resolve_manual_upi_recovery,
 )
 
 TEST_RAZORPAY_SETTINGS = {
@@ -1312,3 +1314,277 @@ class ManualUPIQRPaymentTests(APITestCase):
                 self.assertIn('res.cloudinary.com/demo-cloud', qr_admin.qr_thumbnail(cfg))
         finally:
             qr_field.storage = original_storage
+
+    def test_manual_upi_critical_inventory_rules_for_delivery_and_pickup(self):
+        self._create_qr_config()
+        product_url = reverse('product-detail', kwargs={'slug': self.product.slug})
+
+        # Initial availability = 4
+        init_res = self.client.get(product_url)
+        self.assertEqual(init_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(init_res.data['variants'][0]['available_stock'], 4)
+
+        # Rule 1 & 9: Home delivery UPI QR order reserves atomically & excludes reserved from availability
+        order_data = self._create_upi_order(authenticated_customer=self.customer_a, quantity=2)
+        order = Order.objects.get(order_number=order_data['order_number'])
+        self.assertIsNotNone(order.payment_expires_at)
+        self.inventory.refresh_from_db()
+        self.assertEqual(self.inventory.on_hand_stock, 4)
+        self.assertEqual(self.inventory.reserved_stock, 2)
+        self.assertEqual(self.inventory.available_stock, 2)
+        self.assertEqual(order.stock_state, Order.StockState.RESERVED)
+
+        after_reserve_res = self.client.get(product_url)
+        self.assertEqual(after_reserve_res.data['variants'][0]['available_stock'], 2)
+
+        # Cannot oversell remaining available stock (only 2 left, requesting 3 must fail)
+        oversell_res = self.client.post(
+            self.order_create_url,
+            {
+                'customer_name': 'Oversell Attempt',
+                'customer_mobile': '9876543210',
+                'fulfilment_method': 'store_pickup',
+                'payment_method': 'upi_qr',
+                'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 3}],
+            },
+            format='json',
+        )
+        self.assertEqual(oversell_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Rule 2: Submitting UTR does NOT deduct physical inventory
+        self.client.force_authenticate(user=self.customer_a.user)
+        sub_res = self.client.post(
+            self.submit_utr_url,
+            {'order_number': order.order_number, 'utr_number': '436012340001'},
+            format='json',
+        )
+        self.assertEqual(sub_res.status_code, status.HTTP_201_CREATED)
+        self.inventory.refresh_from_db()
+        self.assertEqual(self.inventory.on_hand_stock, 4)
+        self.assertEqual(self.inventory.reserved_stock, 2)
+        self.assertFalse(
+            InventoryMovement.objects.filter(
+                order=order,
+                movement_type=InventoryMovement.MovementType.SALE_DEDUCTION,
+            ).exists()
+        )
+
+        # Rule 5: Rejecting UTR keeps order active and keeps inventory reserved (does NOT release stock)
+        first_sub = order.manual_upi_payments.get()
+        reject_manual_upi_payment(
+            first_sub,
+            admin_user=self.admin_user,
+            rejection_reason='UTR mismatch on merchant statement.',
+        )
+        order.refresh_from_db()
+        self.inventory.refresh_from_db()
+        self.assertEqual(order.order_status, Order.OrderStatus.PENDING)
+        self.assertEqual(order.stock_state, Order.StockState.RESERVED)
+        self.assertEqual(self.inventory.on_hand_stock, 4)
+        self.assertEqual(self.inventory.reserved_stock, 2)
+        self.assertFalse(
+            InventoryMovement.objects.filter(
+                order=order,
+                movement_type=InventoryMovement.MovementType.RESERVATION_RELEASE,
+            ).exists()
+        )
+
+        # Submit valid UTR & Admin marks Paid -> Rule 3: inventory MUST remain reserved, not deducted
+        self.client.post(
+            self.submit_utr_url,
+            {'order_number': order.order_number, 'utr_number': '436012340002'},
+            format='json',
+        )
+        second_sub = order.manual_upi_payments.first()
+        approve_manual_upi_payment(second_sub, admin_user=self.admin_user, review_note='Settled in PhonePe Business.')
+        order.refresh_from_db()
+        self.inventory.refresh_from_db()
+        self.assertEqual(order.payment_status, Order.PaymentStatus.PAID)
+        self.assertEqual(order.stock_state, Order.StockState.RESERVED)
+        self.assertEqual(self.inventory.on_hand_stock, 4)
+        self.assertEqual(self.inventory.reserved_stock, 2)
+
+        # Confirmed & Processing stay reserved; Rule 4 & 7: Shipped deducts exactly once
+        transition_order_status(order, Order.OrderStatus.CONFIRMED, changed_by=self.admin_user)
+        transition_order_status(order, Order.OrderStatus.PROCESSING, changed_by=self.admin_user)
+        self.inventory.refresh_from_db()
+        self.assertEqual(self.inventory.on_hand_stock, 4)
+        self.assertEqual(self.inventory.reserved_stock, 2)
+
+        transition_order_status(order, Order.OrderStatus.SHIPPED, changed_by=self.admin_user)
+        order.refresh_from_db()
+        self.inventory.refresh_from_db()
+        self.assertEqual(order.stock_state, Order.StockState.DEDUCTED)
+        self.assertEqual(self.inventory.on_hand_stock, 2)
+        self.assertEqual(self.inventory.reserved_stock, 0)
+        self.assertEqual(
+            InventoryMovement.objects.filter(
+                order=order,
+                movement_type=InventoryMovement.MovementType.SALE_DEDUCTION,
+            ).count(),
+            1,
+        )
+
+        # Delivering afterwards must not deduct again
+        transition_order_status(order, Order.OrderStatus.DELIVERED, changed_by=self.admin_user)
+        self.inventory.refresh_from_db()
+        self.assertEqual(self.inventory.on_hand_stock, 2)
+
+        # Store pickup UPI QR order: Ready for Pickup keeps stock reserved; Picked Up deducts physical stock once
+        pickup_res = self.client.post(
+            self.order_create_url,
+            {
+                'customer_name': 'Pickup Buyer',
+                'customer_mobile': '9876543210',
+                'fulfilment_method': 'store_pickup',
+                'pickup_date': (timezone.localdate() + timedelta(days=1)).isoformat(),
+                'pickup_time': '15:30',
+                'payment_method': 'upi_qr',
+                'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+            },
+            format='json',
+        )
+        self.assertEqual(pickup_res.status_code, status.HTTP_201_CREATED, pickup_res.data)
+        pickup_order = Order.objects.get(order_number=pickup_res.data['order_number'])
+        self.inventory.refresh_from_db()
+        self.assertEqual(self.inventory.on_hand_stock, 2)
+        self.assertEqual(self.inventory.reserved_stock, 1)
+
+        self.client.post(
+            self.submit_utr_url,
+            {'order_number': pickup_order.order_number, 'utr_number': '436012340003'},
+            format='json',
+        )
+        pickup_sub = pickup_order.manual_upi_payments.first()
+        approve_manual_upi_payment(pickup_sub, admin_user=self.admin_user)
+        transition_order_status(pickup_order, Order.OrderStatus.CONFIRMED, changed_by=self.admin_user)
+        transition_order_status(pickup_order, Order.OrderStatus.PROCESSING, changed_by=self.admin_user)
+        transition_order_status(pickup_order, Order.OrderStatus.READY_FOR_PICKUP, changed_by=self.admin_user)
+        self.inventory.refresh_from_db()
+        self.assertEqual(self.inventory.on_hand_stock, 2)
+        self.assertEqual(self.inventory.reserved_stock, 1)
+
+        transition_order_status(pickup_order, Order.OrderStatus.PICKED_UP, changed_by=self.admin_user)
+        pickup_order.refresh_from_db()
+        self.inventory.refresh_from_db()
+        self.assertEqual(pickup_order.stock_state, Order.StockState.DEDUCTED)
+        self.assertEqual(self.inventory.on_hand_stock, 1)
+        self.assertEqual(self.inventory.reserved_stock, 0)
+        self.assertEqual(
+            InventoryMovement.objects.filter(
+                order=pickup_order,
+                movement_type=InventoryMovement.MovementType.SALE_DEDUCTION,
+            ).count(),
+            1,
+        )
+
+    def test_manual_upi_expiry_single_release_and_late_payment_recovery_workflow(self):
+        self._create_qr_config()
+        expired_data = self._create_upi_order(authenticated_customer=self.customer_a, quantity=2)
+        expired_order = Order.objects.get(order_number=expired_data['order_number'])
+
+        pending_review_data = self._create_upi_order(authenticated_customer=self.customer_a, quantity=1)
+        pending_review_order = Order.objects.get(order_number=pending_review_data['order_number'])
+
+        self.inventory.refresh_from_db()
+        self.assertEqual(self.inventory.reserved_stock, 3)
+
+        # Submit UTR on second order before expiry
+        self.client.force_authenticate(user=self.customer_a.user)
+        self.client.post(
+            self.submit_utr_url,
+            {'order_number': pending_review_order.order_number, 'utr_number': '436088880001'},
+            format='json',
+        )
+
+        # Expire both timestamps, then run cleanup command twice
+        past_time = timezone.now() - timedelta(minutes=120)
+        Order.objects.filter(pk__in=[expired_order.pk, pending_review_order.pk]).update(payment_expires_at=past_time)
+
+        call_command('expire_unpaid_orders')
+        call_command('expire_unpaid_orders')  # idempotent: must not release twice!
+
+        expired_order.refresh_from_db()
+        pending_review_order.refresh_from_db()
+        self.inventory.refresh_from_db()
+
+        # Rule 6 & 7: Unsubmitted UPI order cancelled & released once; pending-verification order NOT auto-expired
+        self.assertEqual(expired_order.order_status, Order.OrderStatus.CANCELLED)
+        self.assertEqual(expired_order.stock_state, Order.StockState.RELEASED)
+        self.assertEqual(pending_review_order.order_status, Order.OrderStatus.PENDING)
+        self.assertEqual(pending_review_order.stock_state, Order.StockState.RESERVED)
+        self.assertEqual(self.inventory.reserved_stock, 1)
+        self.assertEqual(
+            InventoryMovement.objects.filter(
+                order=expired_order,
+                movement_type=InventoryMovement.MovementType.RESERVATION_RELEASE,
+            ).count(),
+            1,
+        )
+
+        # Rule 8: Late UTR submission against expired/cancelled order creates NEEDS_RECOVERY, returns 410, keeps stock untouched
+        late_res = self.client.post(
+            self.submit_utr_url,
+            {'order_number': expired_order.order_number, 'utr_number': '436088880002'},
+            format='json',
+        )
+        self.assertEqual(late_res.status_code, status.HTTP_410_GONE)
+        self.assertEqual(late_res.data['code'], 'order_payment_expired')
+        self.assertEqual(late_res.data['manual_upi_payment']['status'], ManualUPIPayment.Status.NEEDS_RECOVERY)
+
+        late_sub = ManualUPIPayment.objects.get(order=expired_order, utr_number='436088880002')
+        self.inventory.refresh_from_db()
+        self.assertEqual(self.inventory.on_hand_stock, 4)
+        self.assertEqual(self.inventory.reserved_stock, 1)
+
+        # OrderAdmin workflow guide surfaces late recovery guidance clearly even though order is Cancelled
+        order_admin = OrderAdmin(Order, AdminSite())
+        guide_html = str(order_admin.order_workflow_guide(expired_order))
+        self.assertIn('Late UPI Payment Recovery Needed', guide_html)
+
+        # Late admin verification of pending_review_order past its deadline flags NEEDS_RECOVERY & releases stock once
+        pending_sub = pending_review_order.manual_upi_payments.get()
+        with self.assertRaises(PaymentExpiredError):
+            approve_manual_upi_payment(pending_sub, admin_user=self.admin_user, review_note='Late verification check.')
+        pending_review_order.refresh_from_db()
+        pending_sub.refresh_from_db()
+        self.inventory.refresh_from_db()
+        self.assertEqual(pending_review_order.order_status, Order.OrderStatus.CANCELLED)
+        self.assertEqual(pending_review_order.stock_state, Order.StockState.RELEASED)
+        self.assertEqual(pending_sub.status, ManualUPIPayment.Status.NEEDS_RECOVERY)
+        self.assertEqual(self.inventory.reserved_stock, 0)
+        self.assertEqual(self.inventory.on_hand_stock, 4)
+
+        # Admin resolves late recovery with mandatory audit note without modifying inventory
+        upi_admin = ManualUPIPaymentAdmin(ManualUPIPayment, AdminSite())
+        rf = RequestFactory()
+        req = rf.post('/admin/payments/manualupipayment/')
+        req.user = self.admin_user
+        form = ManualUPIPaymentAdminForm(
+            data={
+                'verification_decision': 'resolve_recovery_refunded',
+                'reconciliation_note': 'Refunded Rs 39,998.00 via PhonePe Business TXN R999111.',
+            },
+            instance=late_sub,
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+        with patch('payments.admin.messages.success'):
+            upi_admin.save_model(req, late_sub, form, change=True)
+
+        late_sub.refresh_from_db()
+        self.inventory.refresh_from_db()
+        self.assertEqual(late_sub.status, ManualUPIPayment.Status.RECOVERY_RESOLVED)
+        self.assertEqual(self.inventory.on_hand_stock, 4)
+        self.assertEqual(self.inventory.reserved_stock, 0)
+        self.assertEqual(
+            [log.action for log in late_sub.audit_logs.all()],
+            ['recovery_flagged', 'recovery_resolved'],
+        )
+        # Non-staff user cannot call resolve_manual_upi_recovery directly
+        with self.assertRaises(PermissionDenied):
+            resolve_manual_upi_recovery(
+                pending_sub,
+                admin_user=self.non_staff_user,
+                resolution='refunded',
+                review_note='Unauthorized check',
+            )

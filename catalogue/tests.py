@@ -1,15 +1,19 @@
+import tempfile
 from decimal import Decimal
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import models
+from django.test import override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
+from customers.models import Customer
 from inventory.models import Inventory, InventoryMovement
 from inventory.services import add_stock
 from orders.models import Order, OrderItem
 from .admin import ProductVariantInlineFormSet
-from .models import Brand, Category, Product, ProductVariant
+from .models import Brand, Category, Product, ProductImage, ProductVariant
 from .serializers import ProductSerializer
 from .services import archive_product, delete_product_if_safe, get_product_deletion_blockers
 
@@ -453,3 +457,242 @@ class ProductArchivalAndAdminDeletionTests(APITestCase):
         self.assertFalse(self.variant_b.is_active)
         self.assertEqual(Inventory.objects.get(variant=self.variant_a).on_hand_stock, 2)
         self.assertEqual(InventoryMovement.objects.count(), 1)
+
+
+_SHOP_ADMIN_PNG = (
+    b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
+    b'\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00'
+    b'\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82'
+)
+
+
+class ShopOwnerSimplifiedAdminTests(APITestCase):
+    def setUp(self):
+        self._temp_media = tempfile.TemporaryDirectory()
+        self._media_override = override_settings(MEDIA_ROOT=self._temp_media.name)
+        self._media_override.enable()
+
+        User = get_user_model()
+        self.staff_user = User.objects.create_superuser(
+            username='shop_owner',
+            email='owner@isramobiles.test',
+            password='owner_password_123',
+        )
+        self.customer, _ = Customer.get_or_create_for_email('regular@gmail.com')
+
+    def tearDown(self):
+        self._media_override.disable()
+        self._temp_media.cleanup()
+        super().tearDown()
+
+    def test_store_dashboard_restricted_to_staff_and_shows_quick_actions(self):
+        # Unauthenticated or regular non-staff customer cannot access /admin/
+        anon_res = self.client.get(reverse('admin:index'))
+        self.assertEqual(anon_res.status_code, status.HTTP_302_FOUND)
+        self.assertIn('/admin/login/', anon_res['Location'])
+
+        self.client.force_login(self.customer.user)
+        cust_res = self.client.get(reverse('admin:index'))
+        self.assertEqual(cust_res.status_code, status.HTTP_302_FOUND)
+
+        self.client.force_login(self.staff_user)
+        staff_res = self.client.get(reverse('admin:index'))
+        self.assertEqual(staff_res.status_code, status.HTTP_200_OK)
+        self.assertContains(staff_res, 'ISRA MOBILES — Store Admin')
+        self.assertContains(staff_res, 'Store Operations Dashboard')
+        self.assertContains(staff_res, '+ Add New Product')
+        self.assertContains(staff_res, 'Verify PhonePe UTRs')
+        self.assertContains(staff_res, 'PhonePe Merchant QR')
+
+    def test_add_category_brand_and_full_product_with_opening_stock_without_slug_or_json(self):
+        self.client.force_login(self.staff_user)
+
+        # Category & Brand creation without typing slugs
+        cat_res = self.client.post(
+            reverse('admin:catalogue_category_add'),
+            {'name': 'Refurbished Phones', 'is_active': 'on'},
+        )
+        self.assertEqual(cat_res.status_code, status.HTTP_302_FOUND)
+        category = Category.objects.get(name='Refurbished Phones')
+        self.assertEqual(category.slug, 'refurbished-phones')
+
+        brand_res = self.client.post(
+            reverse('admin:catalogue_brand_add'),
+            {'name': 'Apple', 'is_active': 'on'},
+        )
+        self.assertEqual(brand_res.status_code, status.HTTP_302_FOUND)
+        brand = Brand.objects.get(name='Apple')
+        self.assertEqual(brand.slug, 'apple')
+
+        # Single-screen Add Product: blank slug, blank SKU, plain variant fields, opening stock, photo, and blank extra row
+        img = SimpleUploadedFile('iphone14.png', _SHOP_ADMIN_PNG, content_type='image/png')
+        add_res = self.client.post(
+            reverse('admin:catalogue_product_add'),
+            {
+                'name': 'iPhone 14',
+                'category': str(category.pk),
+                'brand': str(brand.pk),
+                'description': 'Clean mint condition.',
+                'is_active': 'on',
+                'slug': '',
+                'variants-TOTAL_FORMS': '2',
+                'variants-INITIAL_FORMS': '0',
+                'variants-MIN_NUM_FORMS': '0',
+                'variants-MAX_NUM_FORMS': '1000',
+                'variants-0-variant_storage': '128GB',
+                'variants-0-variant_colour': 'Midnight',
+                'variants-0-variant_condition': 'Refurbished - Grade A',
+                'variants-0-sku': '',
+                'variants-0-price': '42999.00',
+                'variants-0-compare_at_price': '54900.00',
+                'variants-0-stock_change': '5',
+                'variants-0-is_active': 'on',
+                'variants-0-attributes': '{}',
+                # Untouched blank row 1 should be ignored safely
+                'variants-1-variant_storage': '',
+                'variants-1-variant_colour': '',
+                'variants-1-variant_condition': '',
+                'variants-1-sku': '',
+                'variants-1-price': '',
+                'variants-1-compare_at_price': '',
+                'variants-1-stock_change': '',
+                'variants-1-is_active': 'on',
+                'variants-1-attributes': '{}',
+                'images-TOTAL_FORMS': '1',
+                'images-INITIAL_FORMS': '0',
+                'images-MIN_NUM_FORMS': '0',
+                'images-MAX_NUM_FORMS': '1000',
+                'images-0-image': img,
+                'images-0-is_primary': 'on',
+                'images-0-display_order': '0',
+                'images-0-alt_text': '',
+            },
+        )
+        self.assertEqual(add_res.status_code, status.HTTP_302_FOUND)
+
+        product = Product.objects.get(name='iPhone 14')
+        self.assertEqual(product.slug, 'iphone-14')
+        self.assertEqual(product.variants.count(), 1)
+        variant = product.variants.get()
+        self.assertTrue(variant.sku.startswith('IPHONE-128GB-MIDN-'))
+        self.assertEqual(
+            variant.attributes,
+            {
+                'storage': '128GB',
+                'colour': 'Midnight',
+                'condition': 'Refurbished - Grade A',
+            },
+        )
+        inv = Inventory.objects.get(variant=variant)
+        self.assertTrue(inv.is_configured)
+        self.assertEqual(inv.on_hand_stock, 5)
+        self.assertEqual(inv.available_stock, 5)
+        self.assertEqual(InventoryMovement.objects.filter(variant=variant).count(), 1)
+        saved_img = ProductImage.objects.get(product=product)
+        self.assertEqual(saved_img.alt_text, 'iPhone 14')
+
+        # Creating a second product with same name generates unique slug automatically without failing
+        add_dup_res = self.client.post(
+            reverse('admin:catalogue_product_add'),
+            {
+                'name': 'iPhone 14',
+                'category': str(category.pk),
+                'brand': str(brand.pk),
+                'description': 'Second listing.',
+                'is_active': 'on',
+                'slug': '',
+                'variants-TOTAL_FORMS': '1',
+                'variants-INITIAL_FORMS': '0',
+                'variants-MIN_NUM_FORMS': '0',
+                'variants-MAX_NUM_FORMS': '1000',
+                'variants-0-variant_storage': '256GB',
+                'variants-0-sku': '',
+                'variants-0-price': '46999.00',
+                'variants-0-is_active': 'on',
+                'variants-0-attributes': '{}',
+                'images-TOTAL_FORMS': '0',
+                'images-INITIAL_FORMS': '0',
+                'images-MIN_NUM_FORMS': '0',
+                'images-MAX_NUM_FORMS': '1000',
+            },
+        )
+        self.assertEqual(add_dup_res.status_code, status.HTTP_302_FOUND)
+        self.assertTrue(Product.objects.filter(slug='iphone-14-2').exists())
+
+        # Adjusting stock right on the Product change screen requires a reason when negative and logs movement
+        change_url = reverse('admin:catalogue_product_change', args=[product.pk])
+        missing_reason_res = self.client.post(
+            change_url,
+            {
+                'name': 'iPhone 14',
+                'slug': 'iphone-14',
+                'category': str(category.pk),
+                'brand': str(brand.pk),
+                'description': 'Clean mint condition.',
+                'is_active': 'on',
+                'variants-TOTAL_FORMS': '1',
+                'variants-INITIAL_FORMS': '1',
+                'variants-MIN_NUM_FORMS': '0',
+                'variants-MAX_NUM_FORMS': '1000',
+                'variants-0-id': str(variant.pk),
+                'variants-0-variant_storage': '128GB',
+                'variants-0-variant_colour': 'Midnight',
+                'variants-0-variant_condition': 'Refurbished - Grade A',
+                'variants-0-sku': variant.sku,
+                'variants-0-price': '42999.00',
+                'variants-0-stock_change': '-2',
+                'variants-0-stock_reason': '',
+                'variants-0-is_active': 'on',
+                'variants-0-attributes': '{}',
+                'images-TOTAL_FORMS': '1',
+                'images-INITIAL_FORMS': '1',
+                'images-MIN_NUM_FORMS': '0',
+                'images-MAX_NUM_FORMS': '1000',
+                'images-0-id': str(saved_img.pk),
+                'images-0-is_primary': 'on',
+                'images-0-display_order': '0',
+                'images-0-alt_text': 'iPhone 14',
+            },
+        )
+        self.assertEqual(missing_reason_res.status_code, status.HTTP_200_OK)
+        self.assertContains(missing_reason_res, 'Enter a reason when reducing stock')
+
+        valid_adjust_res = self.client.post(
+            change_url,
+            {
+                'name': 'iPhone 14',
+                'slug': 'iphone-14',
+                'category': str(category.pk),
+                'brand': str(brand.pk),
+                'description': 'Clean mint condition.',
+                'is_active': 'on',
+                'variants-TOTAL_FORMS': '1',
+                'variants-INITIAL_FORMS': '1',
+                'variants-MIN_NUM_FORMS': '0',
+                'variants-MAX_NUM_FORMS': '1000',
+                'variants-0-id': str(variant.pk),
+                'variants-0-variant_storage': '128GB',
+                'variants-0-variant_colour': 'Midnight',
+                'variants-0-variant_condition': 'Refurbished - Grade A',
+                'variants-0-sku': variant.sku,
+                'variants-0-price': '41999.00',
+                'variants-0-stock_change': '-2',
+                'variants-0-stock_reason': 'Sold offline at store counter',
+                'variants-0-is_active': 'on',
+                'variants-0-attributes': '{}',
+                'images-TOTAL_FORMS': '1',
+                'images-INITIAL_FORMS': '1',
+                'images-MIN_NUM_FORMS': '0',
+                'images-MAX_NUM_FORMS': '1000',
+                'images-0-id': str(saved_img.pk),
+                'images-0-is_primary': 'on',
+                'images-0-display_order': '0',
+                'images-0-alt_text': 'iPhone 14',
+            },
+        )
+        self.assertEqual(valid_adjust_res.status_code, status.HTTP_302_FOUND)
+        inv.refresh_from_db()
+        variant.refresh_from_db()
+        self.assertEqual(variant.price, Decimal('41999.00'))
+        self.assertEqual(inv.on_hand_stock, 3)
+        self.assertEqual(InventoryMovement.objects.filter(variant=variant).count(), 2)

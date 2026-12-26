@@ -46,8 +46,10 @@ class PaymentStateError(Exception):
 class PaymentExpiredError(PaymentStateError):
     """Raised when an unpaid online order has passed its payment window."""
 
-    def __init__(self, message):
+    def __init__(self, message, *, submission=None, order=None):
         super().__init__(message, status_code=410, code='order_payment_expired')
+        self.submission = submission
+        self.order = order
 
 
 def hash_guest_access_token(raw_token):
@@ -74,7 +76,10 @@ def authorize_order_access(order, *, customer=None, guest_token=''):
 
 
 def is_order_payment_expired(order, *, at_time=None):
-    if order.payment_method != Order.PaymentMethod.RAZORPAY:
+    if order.payment_method not in (
+        Order.PaymentMethod.RAZORPAY,
+        Order.PaymentMethod.UPI_QR,
+    ):
         return False
     if order.payment_status == Order.PaymentStatus.PAID:
         return False
@@ -104,9 +109,16 @@ def expire_unpaid_order(order, *, reason=None):
         if locked_order.payment_status == Order.PaymentStatus.PAID:
             return False
 
-        # Never expire if a captured attempt already exists
+        # Never expire if a captured attempt or verified/recovery manual UPI exists
         if locked_order.payment_attempts.filter(
             status=PaymentAttempt.Status.CAPTURED
+        ).exists():
+            return False
+        if locked_order.manual_upi_payments.filter(
+            status__in=[
+                ManualUPIPayment.Status.VERIFIED,
+                ManualUPIPayment.Status.NEEDS_RECOVERY,
+            ]
         ).exists():
             return False
 
@@ -863,9 +875,11 @@ def normalize_upi_reference(raw_value):
 
 
 def submit_manual_upi_utr(order, *, raw_utr, payer_note=''):
-    """Record a customer UTR against an order without ever auto-confirming payment."""
+    """Record a customer UTR against an order without ever auto-confirming payment or deducting stock."""
     normalized_utr = normalize_upi_reference(raw_utr)
     sanitized_note = _sanitize_failure_text(payer_note, max_length=255)
+    expired_submission = None
+    expired_order = None
 
     with transaction.atomic():
         locked_order = Order.objects.select_for_update().get(pk=order.pk)
@@ -882,13 +896,6 @@ def submit_manual_upi_utr(order, *, raw_utr, payer_note=''):
                 'Payment for this order is already verified and marked Paid.',
                 status_code=409,
                 code='already_paid',
-            )
-
-        if locked_order.order_status == Order.OrderStatus.CANCELLED:
-            raise PaymentStateError(
-                'This order has been cancelled and cannot accept payment submissions.',
-                status_code=400,
-                code='order_cancelled',
             )
 
         if locked_order.manual_upi_payments.filter(
@@ -915,6 +922,7 @@ def submit_manual_upi_utr(order, *, raw_utr, payer_note=''):
             status__in=[
                 ManualUPIPayment.Status.PENDING_VERIFICATION,
                 ManualUPIPayment.Status.VERIFIED,
+                ManualUPIPayment.Status.NEEDS_RECOVERY,
             ],
         ).exists():
             raise PaymentStateError(
@@ -934,51 +942,132 @@ def submit_manual_upi_utr(order, *, raw_utr, payer_note=''):
                 code='invalid_amount',
             )
 
-        try:
-            with transaction.atomic():
-                submission = ManualUPIPayment.objects.create(
-                    order=locked_order,
-                    merchant_qr_config=qr_config,
-                    merchant_name_snapshot=qr_config.merchant_name if qr_config else '',
-                    merchant_upi_id_snapshot=qr_config.upi_id if qr_config else '',
-                    utr_number=normalized_utr,
-                    expected_amount=expected_amount,
-                    currency=getattr(settings, 'RAZORPAY_CURRENCY', 'INR'),
-                    payer_note=sanitized_note,
-                    status=ManualUPIPayment.Status.PENDING_VERIFICATION,
-                )
-        except IntegrityError as exc:
-            raise PaymentStateError(
-                'This UPI / UTR reference cannot be reused or another submission is already awaiting verification.',
-                status_code=409,
-                code='duplicate_utr',
-            ) from exc
-
-        locked_order.payment_status = Order.PaymentStatus.PENDING_VERIFICATION
-        locked_order.save(update_fields=['payment_status', 'updated_at'])
-
-        ManualUPIPaymentAuditLog.objects.create(
-            manual_payment=submission,
-            order=locked_order,
-            action=ManualUPIPaymentAuditLog.Action.UTR_SUBMITTED,
-            previous_status='',
-            new_status=ManualUPIPayment.Status.PENDING_VERIFICATION,
-            utr_snapshot=submission.utr_number,
-            expected_amount=submission.expected_amount,
-            actor=None,
-            note=sanitized_note or 'Customer submitted UPI reference for manual verification.',
+        is_expired_or_cancelled = (
+            locked_order.order_status == Order.OrderStatus.CANCELLED
+            or is_order_payment_expired(locked_order)
         )
 
-        transaction.on_commit(
-            lambda order_id=locked_order.id, sub_ref=submission.reference, utr=submission.utr_number, amt=submission.expected_amount: send_order_emails(
-                order_id,
-                event='upi_utr_submitted',
-                extra_rows=[
-                    ('Submission Reference', sub_ref),
-                    ('Submitted UTR / Ref', utr),
-                    ('Expected Amount', f'Rs. {amt:.2f}'),
-                ],
+        if is_expired_or_cancelled:
+            if locked_order.manual_upi_payments.filter(
+                status=ManualUPIPayment.Status.NEEDS_RECOVERY
+            ).exists():
+                raise PaymentStateError(
+                    'A late payment reference is already flagged for manual recovery on this expired order.',
+                    status_code=409,
+                    code='recovery_already_flagged',
+                )
+
+            if locked_order.order_status != Order.OrderStatus.CANCELLED:
+                locked_order, _ = transition_order_status(
+                    locked_order,
+                    Order.OrderStatus.CANCELLED,
+                    changed_by=None,
+                    note='Order cancelled automatically because the UPI QR payment window expired.',
+                    is_customer_visible=True,
+                )
+
+            try:
+                with transaction.atomic():
+                    expired_submission = ManualUPIPayment.objects.create(
+                        order=locked_order,
+                        merchant_qr_config=qr_config,
+                        merchant_name_snapshot=qr_config.merchant_name if qr_config else '',
+                        merchant_upi_id_snapshot=qr_config.upi_id if qr_config else '',
+                        utr_number=normalized_utr,
+                        expected_amount=expected_amount,
+                        currency=getattr(settings, 'RAZORPAY_CURRENCY', 'INR'),
+                        payer_note=sanitized_note,
+                        status=ManualUPIPayment.Status.NEEDS_RECOVERY,
+                        review_note='Late UTR submitted after order expiry or cancellation. Inventory already released.',
+                    )
+            except IntegrityError as exc:
+                raise PaymentStateError(
+                    'This UPI / UTR reference has already been submitted for another order.',
+                    status_code=409,
+                    code='duplicate_utr',
+                ) from exc
+
+            ManualUPIPaymentAuditLog.objects.create(
+                manual_payment=expired_submission,
+                order=locked_order,
+                action=ManualUPIPaymentAuditLog.Action.RECOVERY_FLAGGED,
+                previous_status='',
+                new_status=ManualUPIPayment.Status.NEEDS_RECOVERY,
+                utr_snapshot=expired_submission.utr_number,
+                expected_amount=expired_submission.expected_amount,
+                actor=None,
+                note=(
+                    sanitized_note
+                    or 'Customer submitted UPI reference after order expiry/cancellation. Reserved stock released; manual recovery required.'
+                ),
             )
+            transaction.on_commit(
+                lambda order_id=locked_order.id, sub_ref=expired_submission.reference, utr=expired_submission.utr_number, amt=expired_submission.expected_amount: send_order_emails(
+                    order_id,
+                    event='upi_utr_submitted',
+                    extra_rows=[
+                        ('URGENT RECOVERY', 'Late UTR submitted AFTER order expiry/cancellation (stock released).'),
+                        ('Submission Reference', sub_ref),
+                        ('Submitted UTR / Ref', utr),
+                        ('Expected Amount', f'Rs. {amt:.2f}'),
+                    ],
+                )
+            )
+            expired_order = locked_order
+        else:
+            try:
+                with transaction.atomic():
+                    submission = ManualUPIPayment.objects.create(
+                        order=locked_order,
+                        merchant_qr_config=qr_config,
+                        merchant_name_snapshot=qr_config.merchant_name if qr_config else '',
+                        merchant_upi_id_snapshot=qr_config.upi_id if qr_config else '',
+                        utr_number=normalized_utr,
+                        expected_amount=expected_amount,
+                        currency=getattr(settings, 'RAZORPAY_CURRENCY', 'INR'),
+                        payer_note=sanitized_note,
+                        status=ManualUPIPayment.Status.PENDING_VERIFICATION,
+                    )
+            except IntegrityError as exc:
+                raise PaymentStateError(
+                    'This UPI / UTR reference cannot be reused or another submission is already awaiting verification.',
+                    status_code=409,
+                    code='duplicate_utr',
+                ) from exc
+
+            locked_order.payment_status = Order.PaymentStatus.PENDING_VERIFICATION
+            locked_order.save(update_fields=['payment_status', 'updated_at'])
+
+            ManualUPIPaymentAuditLog.objects.create(
+                manual_payment=submission,
+                order=locked_order,
+                action=ManualUPIPaymentAuditLog.Action.UTR_SUBMITTED,
+                previous_status='',
+                new_status=ManualUPIPayment.Status.PENDING_VERIFICATION,
+                utr_snapshot=submission.utr_number,
+                expected_amount=submission.expected_amount,
+                actor=None,
+                note=sanitized_note or 'Customer submitted UPI reference for manual verification.',
+            )
+
+            transaction.on_commit(
+                lambda order_id=locked_order.id, sub_ref=submission.reference, utr=submission.utr_number, amt=submission.expected_amount: send_order_emails(
+                    order_id,
+                    event='upi_utr_submitted',
+                    extra_rows=[
+                        ('Submission Reference', sub_ref),
+                        ('Submitted UTR / Ref', utr),
+                        ('Expected Amount', f'Rs. {amt:.2f}'),
+                    ],
+                )
+            )
+
+    if expired_submission is not None:
+        raise PaymentExpiredError(
+            'This order expired or was cancelled and its reserved stock has been released. '
+            'Your payment reference has been flagged for manual recovery review.',
+            submission=expired_submission,
+            order=expired_order,
         )
 
     return submission, locked_order
@@ -997,9 +1086,11 @@ def _require_authorised_staff_reviewer(admin_user):
 
 
 def approve_manual_upi_payment(manual_payment, *, admin_user, review_note=''):
-    """Mark a manual UPI submission verified and mark the order Paid ONLY by an authorised admin."""
+    """Mark a manual UPI submission verified and mark order Paid (keeping stock reserved until shipment/pickup)."""
     _require_authorised_staff_reviewer(admin_user)
     cleaned_note = (review_note or '').strip()
+    recovery_flagged_submission = None
+    recovery_flagged_order = None
 
     with transaction.atomic():
         locked_submission = (
@@ -1015,12 +1106,6 @@ def approve_manual_upi_payment(manual_payment, *, admin_user, review_note=''):
                 status_code=400,
                 code='invalid_submission_state',
             )
-        if locked_order.order_status == Order.OrderStatus.CANCELLED:
-            raise PaymentStateError(
-                'Cannot mark payment as Paid for a cancelled order.',
-                status_code=400,
-                code='order_cancelled',
-            )
         if locked_order.payment_status == Order.PaymentStatus.PAID:
             raise PaymentStateError(
                 'This order is already marked Paid.',
@@ -1034,18 +1119,146 @@ def approve_manual_upi_payment(manual_payment, *, admin_user, review_note=''):
                 code='amount_mismatch',
             )
 
-        previous_status = locked_submission.status
+        if (
+            locked_order.order_status == Order.OrderStatus.CANCELLED
+            or is_order_payment_expired(locked_order)
+        ):
+            if locked_order.order_status != Order.OrderStatus.CANCELLED:
+                locked_order, _ = transition_order_status(
+                    locked_order,
+                    Order.OrderStatus.CANCELLED,
+                    changed_by=admin_user,
+                    note='Order expired before UPI payment verification; reserved stock released.',
+                    is_customer_visible=True,
+                )
+                locked_submission.refresh_from_db()
+
+            prev_status = locked_submission.status
+            now = timezone.now()
+            locked_submission.status = ManualUPIPayment.Status.NEEDS_RECOVERY
+            locked_submission.reviewed_by = admin_user
+            locked_submission.reviewed_at = now
+            locked_submission.review_note = (
+                cleaned_note
+                or 'Late payment verified after order expiry or cancellation. Reserved stock already released; resolve via manual recovery.'
+            )
+            locked_submission.save(
+                update_fields=[
+                    'status',
+                    'reviewed_by',
+                    'reviewed_at',
+                    'review_note',
+                    'updated_at',
+                ]
+            )
+            ManualUPIPaymentAuditLog.objects.create(
+                manual_payment=locked_submission,
+                order=locked_order,
+                action=ManualUPIPaymentAuditLog.Action.RECOVERY_FLAGGED,
+                previous_status=prev_status,
+                new_status=ManualUPIPayment.Status.NEEDS_RECOVERY,
+                utr_snapshot=locked_submission.utr_number,
+                expected_amount=locked_submission.expected_amount,
+                actor=admin_user,
+                note=locked_submission.review_note,
+            )
+            recovery_flagged_submission = locked_submission
+            recovery_flagged_order = locked_order
+        else:
+            previous_status = locked_submission.status
+            now = timezone.now()
+            locked_submission.status = ManualUPIPayment.Status.VERIFIED
+            locked_submission.rejection_reason = ''
+            if cleaned_note:
+                locked_submission.review_note = cleaned_note
+            locked_submission.reviewed_by = admin_user
+            locked_submission.reviewed_at = now
+            locked_submission.save(
+                update_fields=[
+                    'status',
+                    'rejection_reason',
+                    'review_note',
+                    'reviewed_by',
+                    'reviewed_at',
+                    'updated_at',
+                ]
+            )
+
+            # Mark order Paid while preserving RESERVED stock until shipped/picked_up.
+            locked_order.payment_status = Order.PaymentStatus.PAID
+            locked_order.save(update_fields=['payment_status', 'updated_at'])
+
+            ManualUPIPaymentAuditLog.objects.create(
+                manual_payment=locked_submission,
+                order=locked_order,
+                action=ManualUPIPaymentAuditLog.Action.APPROVED_PAID,
+                previous_status=previous_status,
+                new_status=ManualUPIPayment.Status.VERIFIED,
+                utr_snapshot=locked_submission.utr_number,
+                expected_amount=locked_submission.expected_amount,
+                actor=admin_user,
+                note=cleaned_note or 'Verified incoming transaction against merchant account and marked order Paid.',
+            )
+
+            notify_payment_captured(locked_order)
+            transaction.on_commit(
+                lambda order_id=locked_order.id: send_order_emails(
+                    order_id,
+                    event='payment_captured',
+                )
+            )
+
+    if recovery_flagged_submission is not None:
+        raise PaymentExpiredError(
+            'Order expired or was cancelled before payment approval, and reserved stock has been released. '
+            'This submission was moved to Late Payment (Recovery Needed) for manual refund or replacement handling.',
+            submission=recovery_flagged_submission,
+            order=recovery_flagged_order,
+        )
+
+    return locked_submission, locked_order
+
+
+def resolve_manual_upi_recovery(
+    manual_payment,
+    *,
+    admin_user,
+    resolution,
+    review_note='',
+):
+    """Resolve a late UPI payment after expiry without altering released inventory."""
+    _require_authorised_staff_reviewer(admin_user)
+    if resolution not in ('refunded', 'reordered'):
+        raise ValidationError('Select a valid recovery resolution (refunded or reordered).')
+    cleaned_note = (review_note or '').strip()
+    if not cleaned_note:
+        raise ValidationError('Enter a recovery audit note (e.g. refund UTR or replacement order number).')
+
+    with transaction.atomic():
+        locked_submission = (
+            ManualUPIPayment.objects
+            .select_for_update()
+            .get(pk=manual_payment.pk)
+        )
+        locked_order = Order.objects.select_for_update().get(pk=locked_submission.order_id)
+
+        if locked_submission.status != ManualUPIPayment.Status.NEEDS_RECOVERY:
+            raise PaymentStateError(
+                'Only submissions in Late Payment (Recovery Needed) status can be resolved.',
+                status_code=400,
+                code='invalid_recovery_state',
+            )
+
+        prev_status = locked_submission.status
         now = timezone.now()
-        locked_submission.status = ManualUPIPayment.Status.VERIFIED
-        locked_submission.rejection_reason = ''
-        if cleaned_note:
-            locked_submission.review_note = cleaned_note
+        formatted_note = f'[{resolution.upper()}] {cleaned_note}'
+        locked_submission.status = ManualUPIPayment.Status.RECOVERY_RESOLVED
+        locked_submission.review_note = formatted_note
         locked_submission.reviewed_by = admin_user
         locked_submission.reviewed_at = now
         locked_submission.save(
             update_fields=[
                 'status',
-                'rejection_reason',
                 'review_note',
                 'reviewed_by',
                 'reviewed_at',
@@ -1053,27 +1266,20 @@ def approve_manual_upi_payment(manual_payment, *, admin_user, review_note=''):
             ]
         )
 
-        locked_order.payment_status = Order.PaymentStatus.PAID
-        locked_order.save(update_fields=['payment_status', 'updated_at'])
+        if resolution == 'refunded' and locked_order.payment_status != Order.PaymentStatus.REFUNDED:
+            locked_order.payment_status = Order.PaymentStatus.REFUNDED
+            locked_order.save(update_fields=['payment_status', 'updated_at'])
 
         ManualUPIPaymentAuditLog.objects.create(
             manual_payment=locked_submission,
             order=locked_order,
-            action=ManualUPIPaymentAuditLog.Action.APPROVED_PAID,
-            previous_status=previous_status,
-            new_status=ManualUPIPayment.Status.VERIFIED,
+            action=ManualUPIPaymentAuditLog.Action.RECOVERY_RESOLVED,
+            previous_status=prev_status,
+            new_status=ManualUPIPayment.Status.RECOVERY_RESOLVED,
             utr_snapshot=locked_submission.utr_number,
             expected_amount=locked_submission.expected_amount,
             actor=admin_user,
-            note=cleaned_note or 'Verified incoming transaction against merchant account and marked order Paid.',
-        )
-
-        notify_payment_captured(locked_order)
-        transaction.on_commit(
-            lambda order_id=locked_order.id: send_order_emails(
-                order_id,
-                event='payment_captured',
-            )
+            note=formatted_note,
         )
 
     return locked_submission, locked_order

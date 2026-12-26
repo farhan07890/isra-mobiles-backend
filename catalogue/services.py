@@ -1,9 +1,63 @@
+import re
+import uuid
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Q
+from django.utils.text import slugify
 from inventory.models import Inventory, InventoryMovement
 from orders.models import OrderItem
 from .models import Product, ProductVariant
+
+
+def generate_unique_slug(model_cls, raw_name, *, exclude_pk=None, max_length=50):
+    """Build a unique URL slug automatically from a human display name."""
+    base = slugify(str(raw_name or '').strip()) or 'item'
+    base = base[:max_length].strip('-') or 'item'
+    candidate = base
+    counter = 2
+
+    while True:
+        qs = model_cls.objects.filter(slug__iexact=candidate)
+        if exclude_pk is not None:
+            qs = qs.exclude(pk=exclude_pk)
+        if not qs.exists():
+            return candidate
+        suffix = f'-{counter}'
+        prefix = base[: max(1, max_length - len(suffix))].strip('-') or 'item'
+        candidate = f'{prefix}{suffix}'
+        counter += 1
+
+
+def generate_unique_variant_sku(
+    *,
+    product_name='',
+    storage='',
+    colour='',
+    exclude_pk=None,
+    max_length=100,
+):
+    """Generate a clean readable unique variant SKU when shop owner leaves SKU blank."""
+    def _token(raw, limit):
+        cleaned = re.sub(r'[^A-Z0-9]+', '', str(raw or '').upper())
+        return cleaned[:limit]
+
+    parts = [
+        _token(product_name, 6) or 'ISRA',
+        _token(storage, 6),
+        _token(colour, 4),
+    ]
+    prefix = '-'.join(p for p in parts if p)
+
+    for _ in range(12):
+        suffix = uuid.uuid4().hex[:4].upper()
+        candidate = f'{prefix}-{suffix}'[:max_length]
+        qs = ProductVariant.objects.filter(sku__iexact=candidate)
+        if exclude_pk is not None:
+            qs = qs.exclude(pk=exclude_pk)
+        if not qs.exists():
+            return candidate
+
+    return f'IM-{uuid.uuid4().hex[:10].upper()}'[:max_length]
 
 
 def get_variant_deletion_blockers(variant):

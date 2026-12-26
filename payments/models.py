@@ -245,6 +245,8 @@ class ManualUPIPayment(models.Model):
         VERIFIED = 'verified', 'Verified & Approved'
         REJECTED = 'rejected', 'Rejected'
         EXPIRED = 'expired', 'Expired'
+        NEEDS_RECOVERY = 'needs_recovery', 'Late Payment (Recovery Needed)'
+        RECOVERY_RESOLVED = 'recovery_resolved', 'Late Payment Recovery Resolved'
 
     reference = models.CharField(
         max_length=40,
@@ -301,7 +303,13 @@ class ManualUPIPayment(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=['utr_number'],
-                condition=Q(status__in=['pending_verification', 'verified']),
+                condition=Q(
+                    status__in=[
+                        'pending_verification',
+                        'verified',
+                        'needs_recovery',
+                    ]
+                ),
                 name='unique_active_or_verified_manual_upi_utr',
             ),
             models.UniqueConstraint(
@@ -333,6 +341,8 @@ class ManualUPIPaymentAuditLog(models.Model):
         APPROVED_PAID = 'approved_paid', 'Admin Verified & Marked Paid'
         REJECTED = 'rejected', 'Admin Rejected UTR'
         EXPIRED = 'expired', 'Marked Expired / Cancelled'
+        RECOVERY_FLAGGED = 'recovery_flagged', 'Flagged Late Payment for Manual Recovery'
+        RECOVERY_RESOLVED = 'recovery_resolved', 'Admin Resolved Late Payment Recovery'
 
     manual_payment = models.ForeignKey(
         ManualUPIPayment,

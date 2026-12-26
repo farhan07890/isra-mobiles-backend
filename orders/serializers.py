@@ -587,16 +587,16 @@ class OrderCreateSerializer(serializers.Serializer):
             ).quantize(Decimal('0.01'))
 
             payment_method = validated_data['payment_method']
-            payment_expires_at = (
-                timezone.now()
-                + timedelta(
-                    minutes=getattr(
-                        settings, 'UNPAID_ONLINE_ORDER_EXPIRY_MINUTES', 30
-                    )
+            if payment_method == Order.PaymentMethod.RAZORPAY:
+                payment_expires_at = timezone.now() + timedelta(
+                    minutes=getattr(settings, 'UNPAID_ONLINE_ORDER_EXPIRY_MINUTES', 30)
                 )
-                if payment_method == Order.PaymentMethod.RAZORPAY
-                else None
-            )
+            elif payment_method == Order.PaymentMethod.UPI_QR:
+                payment_expires_at = timezone.now() + timedelta(
+                    minutes=getattr(settings, 'UNPAID_UPI_QR_ORDER_EXPIRY_MINUTES', 60)
+                )
+            else:
+                payment_expires_at = None
 
             order = Order(
                 customer=authenticated_customer,

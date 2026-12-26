@@ -334,6 +334,22 @@ class PaymentManualUPIUTRSubmitAPIView(APIView):
                 {'detail': detail_msg, 'utr_number': [detail_msg]},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        except PaymentExpiredError as exc:
+            payload = {
+                'detail': exc.message,
+                'code': exc.code,
+                'expired': True,
+            }
+            if exc.submission is not None:
+                payload['manual_upi_payment'] = ManualUPIPaymentSafeSerializer(
+                    exc.submission
+                ).data
+            if exc.order is not None:
+                payload['order'] = OrderSerializer(
+                    exc.order,
+                    context={'request': request},
+                ).data
+            return Response(payload, status=status.HTTP_410_GONE)
         except PaymentStateError as exc:
             return Response(
                 {'detail': exc.message, 'code': exc.code},

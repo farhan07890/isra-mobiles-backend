@@ -16,7 +16,10 @@ class Command(BaseCommand):
         expired_orders = (
             Order.objects
             .filter(
-                payment_method=Order.PaymentMethod.RAZORPAY,
+                payment_method__in=[
+                    Order.PaymentMethod.RAZORPAY,
+                    Order.PaymentMethod.UPI_QR,
+                ],
                 order_status=Order.OrderStatus.PENDING,
                 payment_status__in=[
                     Order.PaymentStatus.PENDING,
@@ -27,6 +30,12 @@ class Command(BaseCommand):
                 payment_expires_at__lte=now,
             )
             .exclude(payment_attempts__status=PaymentAttempt.Status.CAPTURED)
+            .exclude(
+                manual_upi_payments__status__in=[
+                    'verified',
+                    'needs_recovery',
+                ]
+            )
             .order_by('id')
         )
 

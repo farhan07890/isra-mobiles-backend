@@ -1,5 +1,6 @@
 from datetime import date, time, timedelta
 from decimal import Decimal
+from unittest.mock import patch
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
@@ -12,7 +13,7 @@ from catalogue.models import Brand, Category, Product, ProductVariant
 from customers.email_otp import InMemoryEmailOTPProvider
 from customers.models import Customer
 from inventory.models import Inventory
-from .admin import OrderAdmin, OrderAdminForm
+from .admin import OrderAdmin, OrderAdminForm, confirm_selected_orders
 from .lifecycle import transition_order_status
 from .models import Order, OrderItem, OrderStatusHistory
 
@@ -470,12 +471,18 @@ class OrderLifecycleAndTrackingTests(APITestCase):
             password='unused_test_password_123',
         )
 
-    def _create_order(self, customer=None, fulfilment='home_delivery'):
+    def _create_order(
+        self,
+        customer=None,
+        fulfilment='home_delivery',
+        payment_method=Order.PaymentMethod.PAY_ON_DELIVERY,
+    ):
         return Order.objects.create(
             customer=customer,
             customer_name='Test Customer',
             customer_mobile='9876543210',
             fulfilment_method=fulfilment,
+            payment_method=payment_method,
             building_details='Flat 1' if fulfilment == 'home_delivery' else '',
             street_locality='MG Road' if fulfilment == 'home_delivery' else '',
             area='Camp' if fulfilment == 'home_delivery' else '',
@@ -726,6 +733,26 @@ class OrderLifecycleAndTrackingTests(APITestCase):
         self.assertEqual(entry.changed_by, self.admin_user)
         self.assertEqual(entry.note, 'Confirmed at store desk.')
         self.assertTrue(entry.is_customer_visible)
+
+        # Quick bulk Confirm action succeeds for Pay on Delivery but blocks unpaid UPI QR orders
+        unpaid_upi = self._create_order(
+            self.customer_a,
+            Order.FulfilmentMethod.STORE_PICKUP,
+            payment_method=Order.PaymentMethod.UPI_QR,
+        )
+        pod_pending = self._create_order(self.customer_a, Order.FulfilmentMethod.HOME_DELIVERY)
+        req_bulk = rf.post('/admin/orders/order/')
+        req_bulk.user = self.admin_user
+        with patch.object(order_admin, 'message_user'):
+            confirm_selected_orders(
+                order_admin,
+                req_bulk,
+                Order.objects.filter(pk__in=[unpaid_upi.pk, pod_pending.pk]),
+            )
+        unpaid_upi.refresh_from_db()
+        pod_pending.refresh_from_db()
+        self.assertEqual(unpaid_upi.order_status, Order.OrderStatus.PENDING)
+        self.assertEqual(pod_pending.order_status, Order.OrderStatus.CONFIRMED)
 
 
 class StorePickupScheduleAndOrderEmailTests(APITestCase):

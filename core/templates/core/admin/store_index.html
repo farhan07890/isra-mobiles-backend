@@ -1,0 +1,63 @@
+{% extends "admin/index.html" %}
+{% load i18n %}
+
+{% block content %}
+{% if store_dashboard %}
+  <div class="isra-owner-hub" style="margin-bottom: 24px;">
+    <p style="margin: 0 0 12px; font-size: 13px; opacity: 0.85;">
+      Quick shortcuts for daily store management — add products with plain storage/colour fields &amp; opening stock, track customer orders, or verify PhonePe QR payments.
+    </p>
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px;">
+      <a href="{% url 'admin:catalogue_product_add' %}" class="button" style="display: block; padding: 14px 16px; text-decoration: none; border-radius: 4px; background: #0F5C4D; color: #ffffff; font-weight: 600;">
+        <span style="display: block; font-size: 14px;">+ Add New Product</span>
+        <span style="display: block; font-size: 12px; font-weight: 400; opacity: 0.9; margin-top: 4px;">
+          Name, variants, opening stock &amp; photos in one place
+        </span>
+      </a>
+
+      <a href="{% url 'admin:catalogue_product_changelist' %}" style="display: block; padding: 14px 16px; text-decoration: none; border-radius: 4px; border: 1px solid var(--border-color, #ccc); background: var(--body-bg, #fff);">
+        <span style="display: block; font-size: 14px; font-weight: 600; color: var(--body-fg, #141615);">Products &amp; Stock ({{ store_dashboard.active_products_count }})</span>
+        <span style="display: block; font-size: 12px; color: var(--body-quiet-color, #666); margin-top: 4px;">
+          Edit prices, add/adjust stock, or archive old products
+        </span>
+      </a>
+
+      <a href="{% url 'admin:orders_order_changelist' %}?order_status__exact=pending" style="display: block; padding: 14px 16px; text-decoration: none; border-radius: 4px; border: 1px solid var(--border-color, #ccc); background: var(--body-bg, #fff);">
+        <span style="display: block; font-size: 14px; font-weight: 600; color: var(--body-fg, #141615);">Pending Orders ({{ store_dashboard.pending_orders_count }})</span>
+        <span style="display: block; font-size: 12px; color: var(--body-quiet-color, #666); margin-top: 4px;">
+          Confirm orders, mark ready for pickup, shipped or delivered
+        </span>
+      </a>
+
+      <a href="{% url 'admin:payments_manualupipayment_changelist' %}?status__exact=pending_verification" style="display: block; padding: 14px 16px; text-decoration: none; border-radius: 4px; border: 1px solid {% if store_dashboard.pending_upi_count %}#c98a3b{% else %}var(--border-color, #ccc){% endif %}; background: var(--body-bg, #fff);">
+        <span style="display: block; font-size: 14px; font-weight: 600; color: {% if store_dashboard.pending_upi_count %}#8f5714{% else %}var(--body-fg, #141615){% endif %};">Verify PhonePe UTRs ({{ store_dashboard.pending_upi_count }})</span>
+        <span style="display: block; font-size: 12px; color: var(--body-quiet-color, #666); margin-top: 4px;">
+          Match UTR against PhonePe Business app &amp; mark Paid
+        </span>
+      </a>
+
+      <a href="{% url 'admin:payments_merchantupiqrconfig_changelist' %}" style="display: block; padding: 14px 16px; text-decoration: none; border-radius: 4px; border: 1px solid var(--border-color, #ccc); background: var(--body-bg, #fff);">
+        <span style="display: block; font-size: 14px; font-weight: 600; color: var(--body-fg, #141615);">PhonePe Merchant QR ({% if store_dashboard.has_active_qr %}Active{% else %}Not Set{% endif %})</span>
+        <span style="display: block; font-size: 12px; color: var(--body-quiet-color, #666); margin-top: 4px;">
+          Upload or replace QR image &amp; Merchant UPI ID
+        </span>
+      </a>
+
+      <a href="{% url 'admin:inventory_inventory_changelist' %}?stock_level=low_or_out" style="display: block; padding: 14px 16px; text-decoration: none; border-radius: 4px; border: 1px solid var(--border-color, #ccc); background: var(--body-bg, #fff);">
+        <span style="display: block; font-size: 14px; font-weight: 600; color: var(--body-fg, #141615);">Low / Out of Stock ({{ store_dashboard.low_stock_count }})</span>
+        <span style="display: block; font-size: 12px; color: var(--body-quiet-color, #666); margin-top: 4px;">
+          Restock variants below low-stock threshold
+        </span>
+      </a>
+
+      <a href="{% url 'admin:catalogue_category_changelist' %}" style="display: block; padding: 14px 16px; text-decoration: none; border-radius: 4px; border: 1px solid var(--border-color, #ccc); background: var(--body-bg, #fff);">
+        <span style="display: block; font-size: 14px; font-weight: 600; color: var(--body-fg, #141615);">Categories &amp; Brands</span>
+        <span style="display: block; font-size: 12px; color: var(--body-quiet-color, #666); margin-top: 4px;">
+          Manage storefront categories (or use + when adding a product)
+        </span>
+      </a>
+    </div>
+  </div>
+{% endif %}
+{{ block.super }}
+{% endblock %}

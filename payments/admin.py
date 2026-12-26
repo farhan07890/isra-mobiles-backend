@@ -10,9 +10,11 @@ from .models import (
     WebhookEvent,
 )
 from .services import (
+    PaymentExpiredError,
     PaymentStateError,
     approve_manual_upi_payment,
     reject_manual_upi_payment,
+    resolve_manual_upi_recovery,
 )
 
 
@@ -128,8 +130,9 @@ class MerchantUPIQRConfigAdmin(admin.ModelAdmin):
     )
     list_filter = ('is_active', 'updated_at')
     search_fields = ('label', 'merchant_name', 'upi_id')
-    readonly_fields = ('qr_preview', 'updated_by', 'created_at', 'updated_at')
+    readonly_fields = ('qr_setup_guide', 'qr_preview', 'updated_by', 'created_at', 'updated_at')
     fields = (
+        'qr_setup_guide',
         'label',
         'merchant_name',
         'upi_id',
@@ -141,6 +144,14 @@ class MerchantUPIQRConfigAdmin(admin.ModelAdmin):
         'created_at',
         'updated_at',
     )
+
+    @admin.display(description='How to Update Merchant QR')
+    def qr_setup_guide(self, obj):
+        return (
+            'Step 1: Enter your shop name (e.g. ISRA MOBILES) and business PhonePe UPI ID. '
+            'Step 2: Upload your PhonePe Business QR photo (saved automatically in Cloudinary). '
+            'Step 3: Keep "Is active" checked and Save — checkout updates immediately without redeploying.'
+        )
 
     @admin.display(description='QR Preview')
     def qr_thumbnail(self, obj):
@@ -192,18 +203,24 @@ class ManualUPIPaymentAuditLogInline(admin.TabularInline):
 
 
 class ManualUPIPaymentAdminForm(forms.ModelForm):
-    DECISION_CHOICES = (
+    PENDING_DECISION_CHOICES = (
         ('', '— No verification action (save without changing payment status) —'),
-        ('approve_paid', 'Verify incoming credit in merchant account & mark Order PAID'),
-        ('reject_utr', 'Reject submitted UTR (requires rejection reason below)'),
+        ('approve_paid', 'Verify incoming credit & mark Order PAID (stock stays reserved until shipped/picked up)'),
+        ('reject_utr', 'Reject submitted UTR (requires rejection reason below; stock stays reserved while order is active)'),
+    )
+    RECOVERY_DECISION_CHOICES = (
+        ('', '— Keep in Late Payment (Recovery Needed) —'),
+        ('resolve_recovery_refunded', 'Resolve Late Payment: Refunded to customer (order stays Cancelled; stock stays Released)'),
+        ('resolve_recovery_reordered', 'Resolve Late Payment: Handled via new order (order stays Cancelled; stock stays Released)'),
     )
 
     verification_decision = forms.ChoiceField(
-        choices=DECISION_CHOICES,
+        choices=PENDING_DECISION_CHOICES,
         required=False,
-        label='Reconciliation Decision',
+        widget=forms.RadioSelect,
+        label='Reconciliation / Recovery Decision',
         help_text=(
-            'Only select Approve after confirming the exact amount and UTR inside your '
+            'Only choose Verify & mark Order PAID after confirming the exact amount and UTR inside your '
             'PhonePe Business / bank statement.'
         ),
     )
@@ -211,7 +228,7 @@ class ManualUPIPaymentAdminForm(forms.ModelForm):
         required=False,
         widget=forms.Textarea(attrs={'rows': 2}),
         label='Admin Audit Note (Internal)',
-        help_text='Recorded append-only in ManualUPIPaymentAuditLog.',
+        help_text='Mandatory when resolving late payment recovery; recorded append-only in ManualUPIPaymentAuditLog.',
     )
     rejection_reason_input = forms.CharField(
         required=False,
@@ -224,16 +241,38 @@ class ManualUPIPaymentAdminForm(forms.ModelForm):
         model = ManualUPIPayment
         fields = ()
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance and self.instance.pk:
+            if self.instance.status == ManualUPIPayment.Status.NEEDS_RECOVERY:
+                self.fields['verification_decision'].choices = self.RECOVERY_DECISION_CHOICES
+            elif self.instance.status != ManualUPIPayment.Status.PENDING_VERIFICATION:
+                self.fields['verification_decision'].choices = (
+                    ('', f'Final status ({self.instance.get_status_display()}) — no action available'),
+                )
+
     def clean(self):
         cleaned = super().clean()
         decision = cleaned.get('verification_decision') or ''
         rejection_reason = (cleaned.get('rejection_reason_input') or '').strip()
+        reconciliation_note = (cleaned.get('reconciliation_note') or '').strip()
 
         if decision and self.instance and self.instance.pk:
-            if self.instance.status != ManualUPIPayment.Status.PENDING_VERIFICATION:
-                raise DjangoValidationError(
-                    'Only Pending Verification submissions can be approved or rejected.'
-                )
+            if decision in ('approve_paid', 'reject_utr'):
+                if self.instance.status != ManualUPIPayment.Status.PENDING_VERIFICATION:
+                    raise DjangoValidationError(
+                        'Only Pending Verification submissions can be approved or rejected.'
+                    )
+            elif decision in ('resolve_recovery_refunded', 'resolve_recovery_reordered'):
+                if self.instance.status != ManualUPIPayment.Status.NEEDS_RECOVERY:
+                    raise DjangoValidationError(
+                        'Only Late Payment (Recovery Needed) submissions can be resolved via recovery.'
+                    )
+                if not reconciliation_note:
+                    self.add_error(
+                        'reconciliation_note',
+                        'Enter a recovery audit note (for example: refund UTR or replacement order number).',
+                    )
         if decision == 'reject_utr' and not rejection_reason:
             self.add_error(
                 'rejection_reason_input',
@@ -281,8 +320,8 @@ class ManualUPIPaymentAdmin(admin.ModelAdmin):
         'reference',
         'order_number',
         'utr_number',
-        'expected_amount',
-        'status',
+        'expected_amount_display',
+        'verification_status_badge',
         'order_payment_status',
         'submitted_at',
         'reviewed_by',
@@ -298,6 +337,7 @@ class ManualUPIPaymentAdmin(admin.ModelAdmin):
     )
     list_select_related = ('order', 'reviewed_by', 'merchant_qr_config')
     readonly_fields = (
+        'reconciliation_checklist',
         'reference',
         'order',
         'utr_number',
@@ -316,6 +356,12 @@ class ManualUPIPaymentAdmin(admin.ModelAdmin):
         'updated_at',
     )
     fieldsets = (
+        (
+            'Verification Checklist (Read Carefully Before Approving)',
+            {
+                'fields': ('reconciliation_checklist',)
+            },
+        ),
         (
             'Submitted Payment Details (Immutable Snapshot)',
             {
@@ -352,6 +398,48 @@ class ManualUPIPaymentAdmin(admin.ModelAdmin):
     inlines = [ManualUPIPaymentAuditLogInline]
     actions = [approve_selected_manual_upi_payments]
 
+    @admin.display(description='Expected Amount', ordering='expected_amount')
+    def expected_amount_display(self, obj):
+        return f'₹{obj.expected_amount:,.2f}'
+
+    @admin.display(description='Verification Status', ordering='status')
+    def verification_status_badge(self, obj):
+        colors = {
+            ManualUPIPayment.Status.PENDING_VERIFICATION: '#8f5714',
+            ManualUPIPayment.Status.VERIFIED: '#2d6a4f',
+            ManualUPIPayment.Status.REJECTED: '#a94442',
+            ManualUPIPayment.Status.EXPIRED: '#686868',
+            ManualUPIPayment.Status.NEEDS_RECOVERY: '#a94442',
+            ManualUPIPayment.Status.RECOVERY_RESOLVED: '#0F5C4D',
+        }
+        return format_html(
+            '<span style="color:{};font-weight:600;">{}</span>',
+            colors.get(obj.status, '#1c1f1e'),
+            obj.get_status_display(),
+        )
+
+    @admin.display(description='Step-by-Step Bank Check')
+    def reconciliation_checklist(self, obj):
+        if obj.status == ManualUPIPayment.Status.NEEDS_RECOVERY:
+            return format_html(
+                '<strong style="color:#a94442;">LATE PAYMENT RECOVERY NEEDED:</strong> Order <strong>{}</strong> '
+                'expired or was cancelled (stock state: <strong>{}</strong>). Do NOT deduct inventory on this order. '
+                'Refund customer in PhonePe Business or handle a replacement order, then record Recovery Resolution below.',
+                obj.order.order_number,
+                obj.order.get_stock_state_display(),
+            )
+        if obj.status != ManualUPIPayment.Status.PENDING_VERIFICATION:
+            return f'Status is final ({obj.get_status_display()}).'
+        return format_html(
+            'Open your <strong>PhonePe Business App</strong> and confirm exact credit of '
+            '<strong>₹{}</strong> matching UTR / Ref <strong>{}</strong> for customer <strong>{} (+91 {})</strong>. '
+            'Inventory stays reserved until order is marked Shipped or Picked Up.',
+            obj.expected_amount,
+            obj.utr_number,
+            obj.order.customer_name,
+            obj.order.customer_mobile,
+        )
+
     @admin.display(description='Order', ordering='order__order_number')
     def order_number(self, obj):
         return obj.order.order_number
@@ -384,7 +472,32 @@ class ManualUPIPaymentAdmin(admin.ModelAdmin):
                 obj.review_note = updated_submission.review_note
                 messages.success(
                     request,
-                    f'{obj.reference} verified cleanly and order {obj.order.order_number} marked PAID.',
+                    f'{obj.reference} verified cleanly and order {obj.order.order_number} marked PAID. Reserved stock stays protected until Shipped / Picked Up.',
+                )
+            except PaymentExpiredError as exc:
+                obj.refresh_from_db()
+                messages.warning(request, exc.message)
+            except (PaymentStateError, PermissionDenied, DjangoValidationError) as exc:
+                msg = getattr(exc, 'message', None) or str(exc)
+                messages.error(request, msg)
+            return
+
+        if decision in ('resolve_recovery_refunded', 'resolve_recovery_reordered'):
+            resolution = 'refunded' if decision == 'resolve_recovery_refunded' else 'reordered'
+            try:
+                updated_submission, _ = resolve_manual_upi_recovery(
+                    obj,
+                    admin_user=request.user,
+                    resolution=resolution,
+                    review_note=note,
+                )
+                obj.status = updated_submission.status
+                obj.reviewed_by = updated_submission.reviewed_by
+                obj.reviewed_at = updated_submission.reviewed_at
+                obj.review_note = updated_submission.review_note
+                messages.success(
+                    request,
+                    f'Late payment recovery for {obj.reference} marked resolved ({resolution}). Inventory remained untouched.',
                 )
             except (PaymentStateError, PermissionDenied, DjangoValidationError) as exc:
                 msg = getattr(exc, 'message', None) or str(exc)

@@ -1,13 +1,17 @@
 import hashlib
 import hmac
 import json
+import tempfile
 from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth import get_user_model
-from django.core.exceptions import ValidationError
+from django.core.cache import cache
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
+from django.db import IntegrityError
 from django.test import RequestFactory, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -17,12 +21,40 @@ from catalogue.models import Brand, Category, Product, ProductVariant
 from customers.email_otp import InMemoryEmailOTPProvider
 from customers.models import Customer
 from inventory.models import Inventory
+from notifications.models import Notification
 from orders.admin import OrderAdminForm
 from orders.lifecycle import transition_order_status
 from orders.models import Order
-from .admin import PaymentAttemptAdmin, WebhookEventAdmin
-from .gateway import RazorpayGateway, is_razorpay_configured
-from .models import PaymentAttempt, WebhookEvent
+from .admin import (
+    ManualUPIPaymentAdmin,
+    ManualUPIPaymentAdminForm,
+    ManualUPIPaymentAuditLogAdmin,
+    MerchantUPIQRConfigAdmin,
+    PaymentAttemptAdmin,
+    WebhookEventAdmin,
+    approve_selected_manual_upi_payments,
+)
+from .gateway import (
+    PaymentGatewayError,
+    RazorpayGateway,
+    get_razorpay_mode,
+    is_razorpay_configured,
+)
+from .models import (
+    ManualUPIPayment,
+    ManualUPIPaymentAuditLog,
+    MerchantUPIQRConfig,
+    PaymentAttempt,
+    WebhookEvent,
+)
+from .security import PaymentCreateRateThrottle, PaymentManualUPIRateThrottle
+from .services import (
+    PaymentStateError,
+    approve_manual_upi_payment,
+    is_upi_qr_configured,
+    normalize_upi_reference,
+    reject_manual_upi_payment,
+)
 
 TEST_RAZORPAY_SETTINGS = {
     'RAZORPAY_ENABLED': True,
@@ -47,6 +79,7 @@ def compute_webhook_signature(raw_body_bytes, secret):
 @override_settings(**TEST_RAZORPAY_SETTINGS)
 class RazorpayPaymentTests(APITestCase):
     def setUp(self):
+        cache.clear()
         self.category = Category.objects.create(name='Smartphones', slug='smartphones')
         self.brand = Brand.objects.create(name='Samsung', slug='samsung')
         self.product = Product.objects.create(
@@ -692,3 +725,590 @@ class RazorpayPaymentTests(APITestCase):
         for mail in InMemoryEmailOTPProvider.outbox:
             self.assertIn(order_number, mail['subject'] + mail['text'])
             self.assertIn('Paid', mail['text'])
+
+    def test_live_razorpay_mode_controls_and_debug_safety(self):
+        # Invalid key prefix must never report configured
+        with override_settings(
+            RAZORPAY_ENABLED=True,
+            RAZORPAY_KEY_ID='invalid_key_prefix',
+            RAZORPAY_KEY_SECRET='secret',
+            RAZORPAY_TEST_MODE_ONLY=False,
+        ):
+            self.assertFalse(is_razorpay_configured())
+            self.assertIsNone(get_razorpay_mode())
+
+        # Live keys remain blocked if DEBUG=True even when RAZORPAY_TEST_MODE_ONLY=False
+        with override_settings(
+            DEBUG=True,
+            RAZORPAY_ENABLED=True,
+            RAZORPAY_KEY_ID='rzp_live_isramobiles123',
+            RAZORPAY_KEY_SECRET='live_secret',
+            RAZORPAY_TEST_MODE_ONLY=False,
+        ):
+            self.assertFalse(is_razorpay_configured())
+            self.assertIsNone(get_razorpay_mode())
+
+        # Live keys activate cleanly ONLY when DEBUG=False and RAZORPAY_TEST_MODE_ONLY=False
+        with override_settings(
+            DEBUG=False,
+            RAZORPAY_ENABLED=True,
+            RAZORPAY_KEY_ID='rzp_live_isramobiles123',
+            RAZORPAY_KEY_SECRET='live_secret',
+            RAZORPAY_TEST_MODE_ONLY=False,
+        ):
+            self.assertTrue(is_razorpay_configured())
+            self.assertEqual(get_razorpay_mode(), 'live')
+            cfg = self.client.get(reverse('orders-config'))
+            self.assertEqual(cfg.status_code, status.HTTP_200_OK)
+            self.assertTrue(cfg.data['online_payment_enabled'])
+            self.assertEqual(cfg.data['online_payment_mode'], 'live')
+            self.assertNotIn('live_secret', cfg.content.decode('utf-8'))
+
+    def test_gateway_id_path_injection_and_malformed_signature_blocked(self):
+        order_data = self._create_online_order(authenticated_customer=self.customer_a)
+        order_number = order_data['order_number']
+        self.client.force_authenticate(user=self.customer_a.user)
+
+        for bad_payment_id in ('../orders', 'pay_123?refund=1', 'pay_123/capture', 'pay 123'):
+            res = self.client.post(
+                self.payment_verify_url,
+                {
+                    'order_number': order_number,
+                    'razorpay_order_id': 'order_RzpSafe1',
+                    'razorpay_payment_id': bad_payment_id,
+                    'razorpay_signature': 'a' * 64,
+                },
+                format='json',
+            )
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        gateway = RazorpayGateway()
+        with self.assertRaises(PaymentGatewayError):
+            gateway.fetch_payment('../orders')
+
+    def test_payment_endpoint_rate_limiting_and_webhook_size_guard(self):
+        order_data = self._create_online_order(authenticated_customer=self.customer_a)
+        order_number = order_data['order_number']
+        self.client.force_authenticate(user=self.customer_a.user)
+
+        with (
+            patch.object(PaymentCreateRateThrottle, 'get_rate', return_value='2/hour'),
+            patch.object(
+                RazorpayGateway,
+                'create_gateway_order',
+                return_value={'id': 'order_RzpThrottle1', 'amount': 2500000, 'currency': 'INR'},
+            ),
+        ):
+            r1 = self.client.post(self.payment_create_url, {'order_number': order_number}, format='json')
+            r2 = self.client.post(self.payment_create_url, {'order_number': order_number}, format='json')
+            r3 = self.client.post(self.payment_create_url, {'order_number': order_number}, format='json')
+
+        self.assertIn(r1.status_code, (status.HTTP_200_OK, status.HTTP_201_CREATED))
+        self.assertIn(r2.status_code, (status.HTTP_200_OK, status.HTTP_201_CREATED))
+        self.assertEqual(r3.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+        oversized_body = b'{' + b' ' * 270000 + b'}'
+        big_wh = self.client.post(
+            self.webhook_url,
+            data=oversized_body,
+            content_type='application/json',
+        )
+        self.assertEqual(big_wh.status_code, 413)
+
+
+_TEST_PNG_BYTES = (
+    b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
+    b'\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00'
+    b'\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82'
+)
+
+
+class ManualUPIQRPaymentTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        InMemoryEmailOTPProvider.outbox.clear()
+        self._temp_media = tempfile.TemporaryDirectory()
+        self._media_override = override_settings(MEDIA_ROOT=self._temp_media.name)
+        self._media_override.enable()
+
+        self.category = Category.objects.create(name='Smartphones', slug='smartphones-upi')
+        self.brand = Brand.objects.create(name='Nothing', slug='nothing-upi')
+        self.product = Product.objects.create(
+            name='Nothing Phone 2a',
+            slug='nothing-phone-2a-upi',
+            category=self.category,
+            brand=self.brand,
+        )
+        self.variant = ProductVariant.objects.create(
+            product=self.product,
+            sku='NP2A-128-BLK',
+            attributes={'storage': '128GB', 'colour': 'Black'},
+            price=Decimal('19999.00'),
+            is_active=True,
+        )
+        self.inventory = Inventory.objects.create(
+            variant=self.variant,
+            on_hand_stock=4,
+            reserved_stock=0,
+            low_stock_threshold=1,
+            is_configured=True,
+        )
+        self.customer_a, _ = Customer.get_or_create_for_mobile('9876543210')
+        self.customer_a.email = 'buyer@gmail.com'
+        self.customer_a.save()
+        self.customer_b, _ = Customer.get_or_create_for_mobile('9123456789')
+
+        User = get_user_model()
+        self.admin_user = User.objects.create_superuser(
+            username='upi_admin',
+            email='upiadmin@isramobiles.test',
+            password='unused_test_password_123',
+        )
+        self.non_staff_user = self.customer_a.user
+
+        self.order_create_url = reverse('order-create')
+        self.submit_utr_url = reverse('payment-upi-qr-submit-utr')
+
+    def tearDown(self):
+        self._media_override.disable()
+        self._temp_media.cleanup()
+        super().tearDown()
+
+    def _create_qr_config(self, *, merchant_name='ISRA MOBILES', upi_id='isramobiles@ybl', is_active=True):
+        return MerchantUPIQRConfig.objects.create(
+            label='Store Desk PhonePe QR',
+            merchant_name=merchant_name,
+            upi_id=upi_id,
+            qr_image=SimpleUploadedFile('phonepe-qr.png', _TEST_PNG_BYTES, content_type='image/png'),
+            is_active=is_active,
+            updated_by=self.admin_user,
+        )
+
+    def _create_upi_order(self, *, authenticated_customer=None, quantity=1, total_override=None):
+        if authenticated_customer is not None:
+            self.client.force_authenticate(user=authenticated_customer.user)
+        else:
+            self.client.force_authenticate(user=None)
+
+        payload = {
+            'customer_name': 'Amina Khan',
+            'customer_mobile': '9876543210',
+            'customer_email': 'amina@gmail.com',
+            'fulfilment_method': 'home_delivery',
+            'payment_method': 'upi_qr',
+            'building_details': 'Flat 12',
+            'street_locality': 'Station Road',
+            'area': 'Camp',
+            'city': 'Pune',
+            'state': 'Maharashtra',
+            'pin_code': '411001',
+            'items': [
+                {
+                    'product_id': self.product.id,
+                    'variant_id': self.variant.id,
+                    'quantity': quantity,
+                }
+            ],
+        }
+        if total_override is not None:
+            payload['total'] = total_override
+
+        res = self.client.post(self.order_create_url, payload, format='json')
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+        return res.data
+
+    def test_unconfigured_qr_blocks_upi_orders_and_admin_activation_enables_live_config(self):
+        self.assertFalse(is_upi_qr_configured())
+        cfg_before = self.client.get(reverse('orders-config'))
+        self.assertEqual(cfg_before.status_code, status.HTTP_200_OK)
+        self.assertFalse(cfg_before.data['upi_qr_enabled'])
+        self.assertEqual(cfg_before.data['upi_qr_image_url'], '')
+
+        blocked = self.client.post(
+            self.order_create_url,
+            {
+                'customer_name': 'Guest Buyer',
+                'customer_mobile': '9876543210',
+                'fulfilment_method': 'store_pickup',
+                'payment_method': 'upi_qr',
+                'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+            },
+            format='json',
+        )
+        self.assertEqual(blocked.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('payment_method', blocked.data)
+        self.assertEqual(Order.objects.count(), 0)
+
+        # Save active QR through Admin workflow (without redeploy)
+        admin_inst = MerchantUPIQRConfigAdmin(MerchantUPIQRConfig, AdminSite())
+        rf = RequestFactory()
+        req = rf.post('/admin/payments/merchantupiqrconfig/')
+        req.user = self.admin_user
+        first_cfg = MerchantUPIQRConfig(
+            label='Old Desk QR',
+            merchant_name='ISRA OLD',
+            upi_id='old@ybl',
+            qr_image=SimpleUploadedFile('old.png', _TEST_PNG_BYTES, content_type='image/png'),
+            is_active=True,
+        )
+        admin_inst.save_model(req, first_cfg, form=None, change=False)
+        self.assertEqual(first_cfg.updated_by, self.admin_user)
+
+        second_cfg = self._create_qr_config(merchant_name='ISRA MOBILES OFFICIAL', upi_id='isramobiles@ybl')
+        first_cfg.refresh_from_db()
+        self.assertFalse(first_cfg.is_active)
+        self.assertTrue(second_cfg.is_active)
+        self.assertTrue(is_upi_qr_configured())
+
+        cfg_after = self.client.get(reverse('orders-config'))
+        self.assertEqual(cfg_after.status_code, status.HTTP_200_OK)
+        self.assertTrue(cfg_after.data['upi_qr_enabled'])
+        self.assertEqual(cfg_after.data['upi_qr_merchant_name'], 'ISRA MOBILES OFFICIAL')
+        self.assertEqual(cfg_after.data['upi_qr_vpa'], 'isramobiles@ybl')
+        self.assertIn('payment_qr', cfg_after.data['upi_qr_image_url'])
+
+    def test_flexible_utr_validation_never_auto_marks_paid_and_enforces_db_uniqueness(self):
+        self._create_qr_config()
+        order_data = self._create_upi_order(authenticated_customer=None, total_override='1.00')
+        order_number = order_data['order_number']
+        guest_token = order_data['guest_access_token']
+        self.assertEqual(Decimal(order_data['total']), Decimal('19999.00'))
+
+        self.inventory.refresh_from_db()
+        self.assertEqual(self.inventory.reserved_stock, 1)
+
+        # Invalid/placeholder UTRs fail validation
+        for bad_utr in ('', '1234', 'PAIDNOWW', '000000000000', 'SHORT1'):
+            bad_res = self.client.post(
+                self.submit_utr_url,
+                {'order_number': order_number, 'utr_number': bad_utr},
+                HTTP_X_ORDER_ACCESS_TOKEN=guest_token,
+                format='json',
+            )
+            self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST, bad_utr)
+
+        # Alphanumeric PhonePe-style transaction IDs and spaced 12-digit UTRs both normalize cleanly
+        self.assertEqual(normalize_upi_reference(' 4360 1234 5678 '), '436012345678')
+        phonepe_ref = 't26122615309988776655'
+        with override_settings(
+            EMAIL_OTP_DELIVERY_BACKEND='in_memory',
+            SHOP_OWNER_EMAIL='owner@isramobiles.test',
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                sub_res = self.client.post(
+                    self.submit_utr_url,
+                    {
+                        'order_number': order_number,
+                        'utr_number': f' {phonepe_ref} ',
+                        'payer_note': 'Paid from PhonePe',
+                        'payment_status': 'paid',  # client tamper attempt ignored
+                    },
+                    HTTP_X_ORDER_ACCESS_TOKEN=guest_token,
+                    format='json',
+                )
+
+        self.assertEqual(sub_res.status_code, status.HTTP_201_CREATED, sub_res.data)
+        self.assertEqual(sub_res.data['payment_status'], Order.PaymentStatus.PENDING_VERIFICATION)
+        self.assertEqual(sub_res.data['manual_upi_payment']['status'], ManualUPIPayment.Status.PENDING_VERIFICATION)
+        self.assertEqual(sub_res.data['manual_upi_payment']['utr_number'], phonepe_ref.upper())
+        self.assertEqual(Decimal(sub_res.data['manual_upi_payment']['expected_amount']), Decimal('19999.00'))
+        self.assertNotIn('review_note', sub_res.data['manual_upi_payment'])
+
+        order = Order.objects.get(order_number=order_number)
+        self.assertEqual(order.payment_status, Order.PaymentStatus.PENDING_VERIFICATION)
+        self.assertEqual(order.order_status, Order.OrderStatus.PENDING)
+
+        # Owner receives action-required alert email (NOT "Paid" confirmation!)
+        owner_alerts = [m for m in InMemoryEmailOTPProvider.outbox if m['to'] == 'owner@isramobiles.test']
+        self.assertEqual(len(owner_alerts), 1)
+        self.assertIn(phonepe_ref.upper(), owner_alerts[0]['text'])
+
+        # Same order cannot submit another UTR while one is Pending Verification
+        dup_same_order = self.client.post(
+            self.submit_utr_url,
+            {'order_number': order_number, 'utr_number': '436012345678'},
+            HTTP_X_ORDER_ACCESS_TOKEN=guest_token,
+            format='json',
+        )
+        self.assertEqual(dup_same_order.status_code, status.HTTP_409_CONFLICT)
+
+        # Second order CANNOT reuse the same UTR (API returns 409 AND DB constraint forbids it)
+        second_order = self._create_upi_order(authenticated_customer=self.customer_a)
+        dup_other_order = self.client.post(
+            self.submit_utr_url,
+            {'order_number': second_order['order_number'], 'utr_number': phonepe_ref.upper()},
+            format='json',
+        )
+        self.assertEqual(dup_other_order.status_code, status.HTTP_409_CONFLICT)
+
+        with self.assertRaises(IntegrityError):
+            ManualUPIPayment.objects.create(
+                order=Order.objects.get(order_number=second_order['order_number']),
+                utr_number=phonepe_ref.upper(),
+                expected_amount=Decimal('19999.00'),
+                status=ManualUPIPayment.Status.PENDING_VERIFICATION,
+            )
+
+    def test_order_access_controls_and_utr_rate_limiting(self):
+        self._create_qr_config()
+        guest_order = self._create_upi_order(authenticated_customer=None)
+        auth_order = self._create_upi_order(authenticated_customer=self.customer_a)
+
+        self.client.force_authenticate(user=None)
+        no_tok = self.client.post(
+            self.submit_utr_url,
+            {'order_number': guest_order['order_number'], 'utr_number': '436099887766'},
+            format='json',
+        )
+        self.assertEqual(no_tok.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.customer_b.user)
+        wrong_user = self.client.post(
+            self.submit_utr_url,
+            {'order_number': auth_order['order_number'], 'utr_number': '436099887766'},
+            format='json',
+        )
+        self.assertEqual(wrong_user.status_code, status.HTTP_403_FORBIDDEN)
+
+        cache.clear()
+        self.client.force_authenticate(user=self.customer_a.user)
+        with patch.object(PaymentManualUPIRateThrottle, 'get_rate', return_value='1/hour'):
+            r1 = self.client.post(
+                self.submit_utr_url,
+                {'order_number': auth_order['order_number'], 'utr_number': '436011112222'},
+                format='json',
+            )
+            r2 = self.client.post(
+                self.submit_utr_url,
+                {'order_number': auth_order['order_number'], 'utr_number': '436011113333'},
+                format='json',
+            )
+        self.assertEqual(r1.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(r2.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    def test_lifecycle_blocks_fulfilment_until_authorised_admin_verifies_and_logs_audit(self):
+        self._create_qr_config()
+        order_data = self._create_upi_order(authenticated_customer=self.customer_a)
+        order_number = order_data['order_number']
+        self.client.force_authenticate(user=self.customer_a.user)
+
+        sub_res = self.client.post(
+            self.submit_utr_url,
+            {'order_number': order_number, 'utr_number': '436055667788'},
+            format='json',
+        )
+        self.assertEqual(sub_res.status_code, status.HTTP_201_CREATED)
+
+        order = Order.objects.get(order_number=order_number)
+        submission = order.manual_upi_payments.get()
+
+        # Fulfilment MUST remain blocked while Pending Verification (inventory stays reserved, not deducted)
+        with self.assertRaises(ValidationError):
+            transition_order_status(order, Order.OrderStatus.CONFIRMED, changed_by=self.admin_user)
+        self.inventory.refresh_from_db()
+        self.assertEqual(self.inventory.on_hand_stock, 4)
+        self.assertEqual(self.inventory.reserved_stock, 1)
+
+        # Non-staff user MUST NEVER approve or reject manual UPI payments
+        with self.assertRaises(PermissionDenied):
+            approve_manual_upi_payment(submission, admin_user=self.non_staff_user)
+        with self.assertRaises(PermissionDenied):
+            reject_manual_upi_payment(
+                submission,
+                admin_user=self.non_staff_user,
+                rejection_reason='Not allowed',
+            )
+
+        # Authorised admin verifies against merchant account via Admin form
+        upi_admin = ManualUPIPaymentAdmin(ManualUPIPayment, AdminSite())
+        rf = RequestFactory()
+        req = rf.post('/admin/payments/manualupipayment/')
+        req.user = self.admin_user
+
+        form = ManualUPIPaymentAdminForm(
+            data={
+                'verification_decision': 'approve_paid',
+                'reconciliation_note': 'Matched Rs 19,999.00 on PhonePe Business UTR 436055667788.',
+            },
+            instance=submission,
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+
+        with override_settings(
+            EMAIL_OTP_DELIVERY_BACKEND='in_memory',
+            SHOP_OWNER_EMAIL='owner@isramobiles.test',
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                with patch('payments.admin.messages.success'):
+                    upi_admin.save_model(req, submission, form, change=True)
+
+        order.refresh_from_db()
+        submission.refresh_from_db()
+        self.assertEqual(order.payment_status, Order.PaymentStatus.PAID)
+        self.assertEqual(submission.status, ManualUPIPayment.Status.VERIFIED)
+        self.assertEqual(submission.reviewed_by, self.admin_user)
+        self.assertIsNotNone(submission.reviewed_at)
+
+        # Audit log created & append-only
+        logs = list(submission.audit_logs.all())
+        self.assertEqual([log.action for log in logs], ['utr_submitted', 'approved_paid'])
+        self.assertEqual(logs[1].actor, self.admin_user)
+        logs[1].note = 'Tamper attempt'
+        with self.assertRaises(ValueError):
+            logs[1].save()
+
+        # Customer receives in-app notification & confirmation emails
+        self.assertTrue(
+            Notification.objects.filter(
+                customer=self.customer_a,
+                order=order,
+                notification_type=Notification.NotificationType.PAYMENT_CAPTURED,
+            ).exists()
+        )
+        self.assertFalse(upi_admin.has_add_permission(req))
+        self.assertFalse(upi_admin.has_delete_permission(req, submission))
+        log_admin = ManualUPIPaymentAuditLogAdmin(ManualUPIPaymentAuditLog, AdminSite())
+        self.assertFalse(log_admin.has_change_permission(req, logs[0]))
+
+        # Fulfilment & stock deduction now succeed cleanly after genuine verification!
+        transition_order_status(order, Order.OrderStatus.CONFIRMED, changed_by=self.admin_user)
+        transition_order_status(order, Order.OrderStatus.PROCESSING, changed_by=self.admin_user)
+        transition_order_status(order, Order.OrderStatus.SHIPPED, changed_by=self.admin_user)
+        self.inventory.refresh_from_db()
+        self.assertEqual(self.inventory.on_hand_stock, 3)
+        self.assertEqual(self.inventory.reserved_stock, 0)
+
+    def test_admin_rejection_resubmission_and_order_cancellation_release_stock(self):
+        self._create_qr_config()
+        order_data = self._create_upi_order(authenticated_customer=self.customer_a)
+        order_number = order_data['order_number']
+        self.client.force_authenticate(user=self.customer_a.user)
+
+        wrong_utr = '436000001111'
+        self.client.post(
+            self.submit_utr_url,
+            {'order_number': order_number, 'utr_number': wrong_utr},
+            format='json',
+        )
+        order = Order.objects.get(order_number=order_number)
+        sub1 = order.manual_upi_payments.get()
+
+        # Reject bogus/unmatched UTR cleanly
+        reject_manual_upi_payment(
+            sub1,
+            admin_user=self.admin_user,
+            rejection_reason='UTR not found in PhonePe Business settlement.',
+            review_note='INTERNAL: Checked statement 15:40, no match.',
+        )
+        order.refresh_from_db()
+        sub1.refresh_from_db()
+        self.assertEqual(order.payment_status, Order.PaymentStatus.FAILED)
+        self.assertEqual(sub1.status, ManualUPIPayment.Status.REJECTED)
+
+        # Internal review_note must NEVER leak in My Orders or Payment Status APIs
+        detail_res = self.client.get(reverse('my-orders-detail', kwargs={'order_number': order_number}))
+        self.assertEqual(detail_res.status_code, status.HTTP_200_OK)
+        self.assertNotIn('INTERNAL', str(detail_res.data))
+        self.assertEqual(detail_res.data['latest_manual_upi']['rejection_reason'], 'UTR not found in PhonePe Business settlement.')
+
+        # Resubmitting that same rejected UTR on this order is blocked, while a corrected UTR works
+        retry_same = self.client.post(
+            self.submit_utr_url,
+            {'order_number': order_number, 'utr_number': wrong_utr},
+            format='json',
+        )
+        self.assertEqual(retry_same.status_code, status.HTTP_400_BAD_REQUEST)
+
+        corrected_res = self.client.post(
+            self.submit_utr_url,
+            {'order_number': order_number, 'utr_number': '436022223333'},
+            format='json',
+        )
+        self.assertEqual(corrected_res.status_code, status.HTTP_201_CREATED)
+
+        # Cancelling unpaid pending-verification order expires the submission and releases reserved stock
+        transition_order_status(order, Order.OrderStatus.CANCELLED, changed_by=self.admin_user)
+        order.refresh_from_db()
+        self.assertEqual(order.order_status, Order.OrderStatus.CANCELLED)
+        self.assertEqual(order.stock_state, Order.StockState.RELEASED)
+        latest_sub = order.manual_upi_payments.first()
+        self.assertEqual(latest_sub.status, ManualUPIPayment.Status.EXPIRED)
+        self.inventory.refresh_from_db()
+        self.assertEqual(self.inventory.reserved_stock, 0)
+        self.assertEqual(self.inventory.on_hand_stock, 4)
+
+        # Admin bulk action test on fresh order
+        order2_data = self._create_upi_order(authenticated_customer=self.customer_a)
+        self.client.post(
+            self.submit_utr_url,
+            {'order_number': order2_data['order_number'], 'utr_number': 'T2612269998887776'},
+            format='json',
+        )
+        sub2 = ManualUPIPayment.objects.get(order__order_number=order2_data['order_number'])
+        rf = RequestFactory()
+        req = rf.post('/admin/payments/manualupipayment/')
+        req.user = self.admin_user
+        upi_admin = ManualUPIPaymentAdmin(ManualUPIPayment, AdminSite())
+        with patch.object(upi_admin, 'message_user'):
+            approve_selected_manual_upi_payments(
+                upi_admin,
+                req,
+                ManualUPIPayment.objects.filter(pk=sub2.pk),
+            )
+        sub2.refresh_from_db()
+        self.assertEqual(sub2.status, ManualUPIPayment.Status.VERIFIED)
+
+    def test_merchant_qr_uses_cloudinary_media_storage_and_renders_admin_preview(self):
+        from core.storage import CloudinaryMediaStorage
+
+        storage = CloudinaryMediaStorage(
+            cloud_name='demo-cloud',
+            api_key='demo-key',
+            api_secret='demo-secret',
+            folder='isra_mobiles',
+        )
+        uploaded_public_ids = []
+
+        class FakeUploader:
+            @staticmethod
+            def upload(_stream, public_id='', **_kwargs):
+                uploaded_public_ids.append(public_id)
+                return {'public_id': public_id, 'format': 'png'}
+
+        class FakeUtils:
+            @staticmethod
+            def cloudinary_url(name, **_kwargs):
+                return f'https://res.cloudinary.com/demo-cloud/image/upload/{name}', {}
+
+        qr_field = MerchantUPIQRConfig._meta.get_field('qr_image')
+        original_storage = qr_field.storage
+        try:
+            qr_field.storage = storage
+            with patch.object(
+                CloudinaryMediaStorage,
+                '_get_cloudinary',
+                return_value=(object(), FakeUploader, FakeUtils),
+            ):
+                cfg = MerchantUPIQRConfig.objects.create(
+                    label='Cloudinary Live QR',
+                    merchant_name='ISRA MOBILES STORE',
+                    upi_id='isramobiles@ybl',
+                    qr_image=SimpleUploadedFile('store-qr.png', _TEST_PNG_BYTES, content_type='image/png'),
+                    is_active=True,
+                )
+                cfg.refresh_from_db()
+                self.assertEqual(len(uploaded_public_ids), 1)
+                self.assertTrue(uploaded_public_ids[0].startswith('isra_mobiles/payment_qr/'))
+
+                cfg_res = self.client.get(reverse('orders-config'))
+                self.assertEqual(cfg_res.status_code, status.HTTP_200_OK)
+                self.assertTrue(cfg_res.data['upi_qr_enabled'])
+                self.assertTrue(
+                    cfg_res.data['upi_qr_image_url'].startswith('https://res.cloudinary.com/demo-cloud/image/upload/')
+                )
+
+                qr_admin = MerchantUPIQRConfigAdmin(MerchantUPIQRConfig, AdminSite())
+                self.assertIn('res.cloudinary.com/demo-cloud', qr_admin.qr_preview(cfg))
+                self.assertIn('res.cloudinary.com/demo-cloud', qr_admin.qr_thumbnail(cfg))
+        finally:
+            qr_field.storage = original_storage

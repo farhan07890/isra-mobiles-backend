@@ -137,3 +137,25 @@ def notify_payment_failed(order, attempt):
         order=order,
         event_key=f'payment_failed:{order.id}:{attempt_id}',
     )
+
+
+def notify_manual_upi_rejected(order, manual_payment):
+    """Notify customer safely when a submitted manual UPI reference could not be verified."""
+    customer = getattr(order, 'customer', None)
+    if customer is None or not getattr(customer, 'is_active', False):
+        return []
+
+    submission_id = getattr(manual_payment, 'id', None) or 'unknown'
+    reason = (getattr(manual_payment, 'rejection_reason', '') or '').strip()
+    suffix = f' Reason: {reason}' if reason else ''
+    return dispatch_customer_notification(
+        customer=customer,
+        notification_type=Notification.NotificationType.PAYMENT_FAILED,
+        title=f'UPI payment verification update for {order.order_number}',
+        message=(
+            f'Your submitted UPI reference for order {order.order_number} could not be matched '
+            f'with our merchant statement.{suffix} Open your order details to submit a valid reference.'
+        ),
+        order=order,
+        event_key=f'manual_upi_rejected:{order.id}:{submission_id}',
+    )

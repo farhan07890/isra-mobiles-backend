@@ -208,19 +208,38 @@ def build_customer_order_email(order, *, event='order_placed'):
     }
 
 
-def build_owner_order_email(order, *, event='order_placed'):
+def build_owner_order_email(order, *, event='order_placed', extra_rows=None):
     items = list(order.items.all())
     is_paid_event = event == 'payment_captured'
-    status_tag = 'Online Payment Paid' if is_paid_event else order.get_fulfilment_method_display()
+    is_utr_event = event == 'upi_utr_submitted'
 
-    subject = (
-        f'[New Order · {status_tag}] {order.order_number} · Rs. {order.total:.2f}'
-    )
-    heading = f'New order received ({order.order_number})'
-    intro = (
-        f'Online payment was captured for order {order.order_number}. Please review fulfilment details below.'
-        if is_paid_event
-        else f'A new {order.get_fulfilment_method_display().lower()} order was placed by {order.customer_name}.'
+    if is_paid_event:
+        status_tag = 'Online Payment Paid'
+        subject = f'[New Order · {status_tag}] {order.order_number} · Rs. {order.total:.2f}'
+        intro = (
+            f'Payment was verified for order {order.order_number}. '
+            'Please review fulfilment details below.'
+        )
+    elif is_utr_event:
+        status_tag = 'UPI UTR Submitted · Check Merchant App'
+        subject = f'[Action Required · {status_tag}] {order.order_number} · Rs. {order.total:.2f}'
+        intro = (
+            f'Customer {order.customer_name} submitted a UPI reference / UTR for order '
+            f'{order.order_number}. Please verify the actual incoming credit of Rs. {order.total:.2f} '
+            'in your merchant account before approving in Django Admin.'
+        )
+    else:
+        status_tag = order.get_fulfilment_method_display()
+        subject = f'[New Order · {status_tag}] {order.order_number} · Rs. {order.total:.2f}'
+        intro = (
+            f'A new {order.get_fulfilment_method_display().lower()} order was placed by '
+            f'{order.customer_name}.'
+        )
+
+    heading = (
+        f'UPI UTR verification needed ({order.order_number})'
+        if is_utr_event
+        else f'New order received ({order.order_number})'
     )
 
     detail_rows = [
@@ -230,6 +249,7 @@ def build_owner_order_email(order, *, event='order_placed'):
         ('Customer Email', get_customer_order_email(order) or 'Not provided'),
         ('Payment Method', order.get_payment_method_display()),
         ('Payment Status', order.get_payment_status_display()),
+        *(extra_rows or []),
         *_build_fulfilment_lines(order),
     ]
 
@@ -253,7 +273,7 @@ def build_owner_order_email(order, *, event='order_placed'):
     }
 
 
-def send_order_emails(order_id, *, event='order_placed'):
+def send_order_emails(order_id, *, event='order_placed', extra_rows=None):
     """Deliver order emails safely to both customer and shop owner without breaking checkout."""
     order = (
         Order.objects
@@ -275,7 +295,7 @@ def send_order_emails(order_id, *, event='order_placed'):
     owner_sent_count = 0
 
     customer_email = get_customer_order_email(order)
-    if customer_email:
+    if customer_email and event != 'upi_utr_submitted':
         customer_msg = build_customer_order_email(order, event=event)
         try:
             provider.send_email(
@@ -299,7 +319,7 @@ def send_order_emails(order_id, *, event='order_placed'):
 
     owner_emails = get_shop_owner_emails()
     if owner_emails:
-        owner_msg = build_owner_order_email(order, event=event)
+        owner_msg = build_owner_order_email(order, event=event, extra_rows=extra_rows)
         for owner_email in owner_emails:
             try:
                 provider.send_email(

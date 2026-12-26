@@ -1,7 +1,7 @@
 from django import forms
 from django.contrib import admin
 from django.core.exceptions import ValidationError as DjangoValidationError
-from payments.models import PaymentAttempt
+from payments.models import ManualUPIPayment, PaymentAttempt
 from .lifecycle import (
     get_allowed_next_statuses,
     transition_order_status,
@@ -79,6 +79,35 @@ class PaymentAttemptInline(admin.TabularInline):
     readonly_fields = fields
     can_delete = False
     ordering = ('-created_at', '-id')
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class ManualUPIPaymentInline(admin.TabularInline):
+    model = ManualUPIPayment
+    extra = 0
+    fields = (
+        'reference',
+        'utr_number',
+        'expected_amount',
+        'currency',
+        'status',
+        'rejection_reason',
+        'reviewed_by',
+        'reviewed_at',
+        'submitted_at',
+    )
+    readonly_fields = fields
+    can_delete = False
+    ordering = ('-submitted_at', '-id')
+    show_change_link = True
 
     def has_add_permission(self, request, obj=None):
         return False
@@ -258,7 +287,12 @@ class OrderAdmin(admin.ModelAdmin):
             },
         ),
     )
-    inlines = [OrderItemInline, PaymentAttemptInline, OrderStatusHistoryInline]
+    inlines = [
+        OrderItemInline,
+        ManualUPIPaymentInline,
+        PaymentAttemptInline,
+        OrderStatusHistoryInline,
+    ]
 
     def has_add_permission(self, request):
         return False

@@ -2,12 +2,14 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 from decimal import Decimal
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from notifications.services import (
+    notify_manual_upi_rejected,
     notify_payment_captured,
     notify_payment_failed,
 )
@@ -20,7 +22,13 @@ from .gateway import (
     SignatureVerificationError,
     get_payment_gateway,
 )
-from .models import PaymentAttempt, WebhookEvent
+from .models import (
+    ManualUPIPayment,
+    ManualUPIPaymentAuditLog,
+    MerchantUPIQRConfig,
+    PaymentAttempt,
+    WebhookEvent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +219,13 @@ def initiate_payment_for_order(order, *, gateway_name='razorpay'):
 
     with transaction.atomic():
         locked_order = Order.objects.select_for_update().get(pk=order.pk)
+
+        if locked_order.payment_method != Order.PaymentMethod.RAZORPAY:
+            raise PaymentStateError(
+                'Online Razorpay checkout is only available for orders using Razorpay.',
+                status_code=400,
+                code='invalid_payment_method',
+            )
 
         if locked_order.payment_status == Order.PaymentStatus.PAID:
             raise PaymentStateError(
@@ -762,3 +777,410 @@ def process_razorpay_webhook(*, raw_body, signature, event_id_header=''):
             update_fields=['payment_attempt', 'processing_status', 'note']
         )
         return {'status': 'processed', 'event_id': raw_event_id}
+
+
+_UTR_REFERENCE_REGEX = re.compile(r'^[A-Z0-9][A-Z0-9._-]{7,49}$')
+_DISALLOWED_UTR_PLACEHOLDERS = {
+    'TEST1234',
+    'TEST0000',
+    'PAIDNOWW',
+    'PAYMENT1',
+    'COMPLETED',
+    'SCREENSHOT',
+    'PENDING1',
+    'NOTAVAILABLE',
+}
+
+
+def get_active_merchant_upi_config():
+    """Return the currently active MerchantUPIQRConfig if it has an uploaded QR image."""
+    config = (
+        MerchantUPIQRConfig.objects
+        .filter(is_active=True)
+        .order_by('-updated_at', '-id')
+        .first()
+    )
+    if config is None or not config.qr_image or not config.merchant_name:
+        return None
+    return config
+
+
+def is_upi_qr_configured():
+    return get_active_merchant_upi_config() is not None
+
+
+def _build_safe_qr_payload(config, *, request=None):
+    if config is None or not config.qr_image:
+        return {
+            'enabled': False,
+            'merchant_name': '',
+            'upi_id': '',
+            'qr_image_url': '',
+            'instructions': '',
+        }
+
+    qr_url = config.qr_image.url
+    if request is not None and qr_url:
+        qr_url = request.build_absolute_uri(qr_url)
+
+    return {
+        'enabled': bool(config.is_active),
+        'merchant_name': config.merchant_name,
+        'upi_id': config.upi_id or '',
+        'qr_image_url': qr_url,
+        'instructions': config.instructions or '',
+    }
+
+
+def get_safe_merchant_upi_config(*, request=None, fallback_to_latest=False):
+    config = get_active_merchant_upi_config()
+    if config is None and fallback_to_latest:
+        config = (
+            MerchantUPIQRConfig.objects
+            .order_by('-is_active', '-updated_at', '-id')
+            .first()
+        )
+        if config is None or not config.qr_image:
+            config = None
+    return _build_safe_qr_payload(config, request=request)
+
+
+def normalize_upi_reference(raw_value):
+    """Normalize and validate an incoming UPI transaction / UTR reference without hardcoding one app's format."""
+    cleaned = re.sub(r'\s+', '', str(raw_value or '').strip()).upper()
+    if not cleaned:
+        raise ValidationError('Enter your UPI transaction / UTR reference number.')
+    if not _UTR_REFERENCE_REGEX.fullmatch(cleaned):
+        raise ValidationError(
+            'Enter a valid UPI / bank reference (8 to 50 letters, numbers, hyphens, dots, or underscores).'
+        )
+
+    core_chars = cleaned.replace('-', '').replace('_', '').replace('.', '')
+    if len(core_chars) < 8 or len(set(core_chars)) < 2 or cleaned in _DISALLOWED_UTR_PLACEHOLDERS:
+        raise ValidationError('Please enter the actual UPI transaction / UTR reference shown in your payment app.')
+
+    return cleaned
+
+
+def submit_manual_upi_utr(order, *, raw_utr, payer_note=''):
+    """Record a customer UTR against an order without ever auto-confirming payment."""
+    normalized_utr = normalize_upi_reference(raw_utr)
+    sanitized_note = _sanitize_failure_text(payer_note, max_length=255)
+
+    with transaction.atomic():
+        locked_order = Order.objects.select_for_update().get(pk=order.pk)
+
+        if locked_order.payment_method != Order.PaymentMethod.UPI_QR:
+            raise PaymentStateError(
+                'UTR submission is only allowed for PhonePe / UPI QR orders.',
+                status_code=400,
+                code='invalid_payment_method',
+            )
+
+        if locked_order.payment_status == Order.PaymentStatus.PAID:
+            raise PaymentStateError(
+                'Payment for this order is already verified and marked Paid.',
+                status_code=409,
+                code='already_paid',
+            )
+
+        if locked_order.order_status == Order.OrderStatus.CANCELLED:
+            raise PaymentStateError(
+                'This order has been cancelled and cannot accept payment submissions.',
+                status_code=400,
+                code='order_cancelled',
+            )
+
+        if locked_order.manual_upi_payments.filter(
+            status=ManualUPIPayment.Status.PENDING_VERIFICATION
+        ).exists():
+            raise PaymentStateError(
+                'A payment reference is already submitted and awaiting verification for this order.',
+                status_code=409,
+                code='pending_verification_exists',
+            )
+
+        if locked_order.manual_upi_payments.filter(
+            utr_number=normalized_utr,
+            status=ManualUPIPayment.Status.REJECTED,
+        ).exists():
+            raise PaymentStateError(
+                'This payment reference was previously rejected for this order. Please check your receipt and enter the correct reference.',
+                status_code=400,
+                code='utr_previously_rejected',
+            )
+
+        if ManualUPIPayment.objects.filter(
+            utr_number=normalized_utr,
+            status__in=[
+                ManualUPIPayment.Status.PENDING_VERIFICATION,
+                ManualUPIPayment.Status.VERIFIED,
+            ],
+        ).exists():
+            raise PaymentStateError(
+                'This UPI / UTR reference has already been submitted for another order.',
+                status_code=409,
+                code='duplicate_utr',
+            )
+
+        qr_config = get_active_merchant_upi_config() or (
+            MerchantUPIQRConfig.objects.order_by('-updated_at', '-id').first()
+        )
+        expected_amount = Decimal(locked_order.total).quantize(Decimal('0.01'))
+        if expected_amount <= 0:
+            raise PaymentStateError(
+                'Order payable amount must be greater than zero.',
+                status_code=400,
+                code='invalid_amount',
+            )
+
+        try:
+            with transaction.atomic():
+                submission = ManualUPIPayment.objects.create(
+                    order=locked_order,
+                    merchant_qr_config=qr_config,
+                    merchant_name_snapshot=qr_config.merchant_name if qr_config else '',
+                    merchant_upi_id_snapshot=qr_config.upi_id if qr_config else '',
+                    utr_number=normalized_utr,
+                    expected_amount=expected_amount,
+                    currency=getattr(settings, 'RAZORPAY_CURRENCY', 'INR'),
+                    payer_note=sanitized_note,
+                    status=ManualUPIPayment.Status.PENDING_VERIFICATION,
+                )
+        except IntegrityError as exc:
+            raise PaymentStateError(
+                'This UPI / UTR reference cannot be reused or another submission is already awaiting verification.',
+                status_code=409,
+                code='duplicate_utr',
+            ) from exc
+
+        locked_order.payment_status = Order.PaymentStatus.PENDING_VERIFICATION
+        locked_order.save(update_fields=['payment_status', 'updated_at'])
+
+        ManualUPIPaymentAuditLog.objects.create(
+            manual_payment=submission,
+            order=locked_order,
+            action=ManualUPIPaymentAuditLog.Action.UTR_SUBMITTED,
+            previous_status='',
+            new_status=ManualUPIPayment.Status.PENDING_VERIFICATION,
+            utr_snapshot=submission.utr_number,
+            expected_amount=submission.expected_amount,
+            actor=None,
+            note=sanitized_note or 'Customer submitted UPI reference for manual verification.',
+        )
+
+        transaction.on_commit(
+            lambda order_id=locked_order.id, sub_ref=submission.reference, utr=submission.utr_number, amt=submission.expected_amount: send_order_emails(
+                order_id,
+                event='upi_utr_submitted',
+                extra_rows=[
+                    ('Submission Reference', sub_ref),
+                    ('Submitted UTR / Ref', utr),
+                    ('Expected Amount', f'Rs. {amt:.2f}'),
+                ],
+            )
+        )
+
+    return submission, locked_order
+
+
+def _require_authorised_staff_reviewer(admin_user):
+    if (
+        admin_user is None
+        or not getattr(admin_user, 'is_authenticated', False)
+        or not getattr(admin_user, 'is_active', False)
+        or not getattr(admin_user, 'is_staff', False)
+    ):
+        raise PermissionDenied(
+            'Only an active authorised administrator can approve or reject manual UPI payments.'
+        )
+
+
+def approve_manual_upi_payment(manual_payment, *, admin_user, review_note=''):
+    """Mark a manual UPI submission verified and mark the order Paid ONLY by an authorised admin."""
+    _require_authorised_staff_reviewer(admin_user)
+    cleaned_note = (review_note or '').strip()
+
+    with transaction.atomic():
+        locked_submission = (
+            ManualUPIPayment.objects
+            .select_for_update()
+            .get(pk=manual_payment.pk)
+        )
+        locked_order = Order.objects.select_for_update().get(pk=locked_submission.order_id)
+
+        if locked_submission.status != ManualUPIPayment.Status.PENDING_VERIFICATION:
+            raise PaymentStateError(
+                f'Only submissions in Pending Verification status can be approved (current: {locked_submission.get_status_display()}).',
+                status_code=400,
+                code='invalid_submission_state',
+            )
+        if locked_order.order_status == Order.OrderStatus.CANCELLED:
+            raise PaymentStateError(
+                'Cannot mark payment as Paid for a cancelled order.',
+                status_code=400,
+                code='order_cancelled',
+            )
+        if locked_order.payment_status == Order.PaymentStatus.PAID:
+            raise PaymentStateError(
+                'This order is already marked Paid.',
+                status_code=409,
+                code='already_paid',
+            )
+        if locked_submission.expected_amount != Decimal(locked_order.total).quantize(Decimal('0.01')):
+            raise PaymentStateError(
+                'Submission expected amount does not match the current server order total.',
+                status_code=409,
+                code='amount_mismatch',
+            )
+
+        previous_status = locked_submission.status
+        now = timezone.now()
+        locked_submission.status = ManualUPIPayment.Status.VERIFIED
+        locked_submission.rejection_reason = ''
+        if cleaned_note:
+            locked_submission.review_note = cleaned_note
+        locked_submission.reviewed_by = admin_user
+        locked_submission.reviewed_at = now
+        locked_submission.save(
+            update_fields=[
+                'status',
+                'rejection_reason',
+                'review_note',
+                'reviewed_by',
+                'reviewed_at',
+                'updated_at',
+            ]
+        )
+
+        locked_order.payment_status = Order.PaymentStatus.PAID
+        locked_order.save(update_fields=['payment_status', 'updated_at'])
+
+        ManualUPIPaymentAuditLog.objects.create(
+            manual_payment=locked_submission,
+            order=locked_order,
+            action=ManualUPIPaymentAuditLog.Action.APPROVED_PAID,
+            previous_status=previous_status,
+            new_status=ManualUPIPayment.Status.VERIFIED,
+            utr_snapshot=locked_submission.utr_number,
+            expected_amount=locked_submission.expected_amount,
+            actor=admin_user,
+            note=cleaned_note or 'Verified incoming transaction against merchant account and marked order Paid.',
+        )
+
+        notify_payment_captured(locked_order)
+        transaction.on_commit(
+            lambda order_id=locked_order.id: send_order_emails(
+                order_id,
+                event='payment_captured',
+            )
+        )
+
+    return locked_submission, locked_order
+
+
+def reject_manual_upi_payment(
+    manual_payment,
+    *,
+    admin_user,
+    rejection_reason,
+    review_note='',
+):
+    """Reject an unmatched or invalid UTR while keeping order fulfilment blocked."""
+    _require_authorised_staff_reviewer(admin_user)
+    cleaned_reason = _sanitize_failure_text(rejection_reason, max_length=255)
+    if not cleaned_reason:
+        raise ValidationError('Provide a rejection reason so the customer knows why verification failed.')
+    cleaned_note = (review_note or '').strip()
+
+    with transaction.atomic():
+        locked_submission = (
+            ManualUPIPayment.objects
+            .select_for_update()
+            .get(pk=manual_payment.pk)
+        )
+        locked_order = Order.objects.select_for_update().get(pk=locked_submission.order_id)
+
+        if locked_submission.status != ManualUPIPayment.Status.PENDING_VERIFICATION:
+            raise PaymentStateError(
+                f'Only submissions in Pending Verification status can be rejected (current: {locked_submission.get_status_display()}).',
+                status_code=400,
+                code='invalid_submission_state',
+            )
+        if locked_order.payment_status == Order.PaymentStatus.PAID:
+            raise PaymentStateError(
+                'Cannot reject a submission on an order that is already Paid.',
+                status_code=409,
+                code='already_paid',
+            )
+
+        previous_status = locked_submission.status
+        now = timezone.now()
+        locked_submission.status = ManualUPIPayment.Status.REJECTED
+        locked_submission.rejection_reason = cleaned_reason
+        if cleaned_note:
+            locked_submission.review_note = cleaned_note
+        locked_submission.reviewed_by = admin_user
+        locked_submission.reviewed_at = now
+        locked_submission.save(
+            update_fields=[
+                'status',
+                'rejection_reason',
+                'review_note',
+                'reviewed_by',
+                'reviewed_at',
+                'updated_at',
+            ]
+        )
+
+        locked_order.payment_status = Order.PaymentStatus.FAILED
+        locked_order.save(update_fields=['payment_status', 'updated_at'])
+
+        ManualUPIPaymentAuditLog.objects.create(
+            manual_payment=locked_submission,
+            order=locked_order,
+            action=ManualUPIPaymentAuditLog.Action.REJECTED,
+            previous_status=previous_status,
+            new_status=ManualUPIPayment.Status.REJECTED,
+            utr_snapshot=locked_submission.utr_number,
+            expected_amount=locked_submission.expected_amount,
+            actor=admin_user,
+            note=cleaned_note or cleaned_reason,
+        )
+
+        notify_manual_upi_rejected(locked_order, locked_submission)
+
+    return locked_submission, locked_order
+
+
+def expire_manual_upi_for_order(order, *, actor=None, note=''):
+    """Mark pending manual UPI submissions expired when an order is cancelled."""
+    with transaction.atomic():
+        pending_qs = list(
+            ManualUPIPayment.objects
+            .select_for_update()
+            .filter(
+                order=order,
+                status=ManualUPIPayment.Status.PENDING_VERIFICATION,
+            )
+        )
+        now = timezone.now()
+        for submission in pending_qs:
+            prev_status = submission.status
+            submission.status = ManualUPIPayment.Status.EXPIRED
+            submission.reviewed_by = actor
+            submission.reviewed_at = now
+            submission.save(
+                update_fields=['status', 'reviewed_by', 'reviewed_at', 'updated_at']
+            )
+            ManualUPIPaymentAuditLog.objects.create(
+                manual_payment=submission,
+                order=order,
+                action=ManualUPIPaymentAuditLog.Action.EXPIRED,
+                previous_status=prev_status,
+                new_status=ManualUPIPayment.Status.EXPIRED,
+                utr_snapshot=submission.utr_number,
+                expected_amount=submission.expected_amount,
+                actor=actor,
+                note=(note or 'Order cancelled before payment verification.').strip(),
+            )

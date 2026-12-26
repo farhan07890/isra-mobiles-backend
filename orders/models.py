@@ -33,6 +33,7 @@ class Order(models.Model):
 
     class PaymentStatus(models.TextChoices):
         PENDING = 'pending', 'Pending'
+        PENDING_VERIFICATION = 'pending_verification', 'Pending Verification'
         PAID = 'paid', 'Paid'
         FAILED = 'failed', 'Failed'
         REFUNDED = 'refunded', 'Refunded'
@@ -40,6 +41,7 @@ class Order(models.Model):
     class PaymentMethod(models.TextChoices):
         PAY_ON_DELIVERY = 'pay_on_delivery', 'Pay on Delivery / Store Pickup'
         RAZORPAY = 'razorpay', 'Online Payment (Razorpay)'
+        UPI_QR = 'upi_qr', 'PhonePe / UPI QR (Manual Verification)'
 
     class StockState(models.TextChoices):
         NONE = 'none', 'No Inventory Reservation'

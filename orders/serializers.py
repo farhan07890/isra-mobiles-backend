@@ -9,6 +9,8 @@ from catalogue.models import ProductVariant
 from core.validators import normalize_indian_mobile, validate_indian_pin_code
 from inventory.services import reserve_stock_for_order
 from payments.gateway import is_razorpay_configured
+from payments.serializers import ManualUPIPaymentSafeSerializer
+from payments.services import get_safe_merchant_upi_config, is_upi_qr_configured
 from .emails import send_order_emails
 from .models import Order, OrderItem, OrderStatusHistory
 
@@ -71,6 +73,8 @@ class OrderSerializer(serializers.ModelSerializer):
         read_only=True,
     )
     delivery_charge_configured = serializers.SerializerMethodField()
+    latest_manual_upi = serializers.SerializerMethodField()
+    merchant_upi_qr = serializers.SerializerMethodField()
 
     class Meta:
         model = Order
@@ -103,12 +107,28 @@ class OrderSerializer(serializers.ModelSerializer):
             'payment_method',
             'payment_method_display',
             'payment_expires_at',
+            'latest_manual_upi',
+            'merchant_upi_qr',
             'items',
             'created_at',
         ]
 
     def get_delivery_charge_configured(self, obj):
         return obj.delivery_charge is not None
+
+    def get_latest_manual_upi(self, obj):
+        if obj.payment_method != Order.PaymentMethod.UPI_QR:
+            return None
+        submission = obj.manual_upi_payments.first()
+        return ManualUPIPaymentSafeSerializer(submission).data if submission is not None else None
+
+    def get_merchant_upi_qr(self, obj):
+        if obj.payment_method != Order.PaymentMethod.UPI_QR:
+            return None
+        return get_safe_merchant_upi_config(
+            request=self.context.get('request'),
+            fallback_to_latest=True,
+        )
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -238,6 +258,8 @@ class MyOrderDetailSerializer(serializers.ModelSerializer):
         read_only=True,
     )
     delivery_charge_configured = serializers.SerializerMethodField()
+    latest_manual_upi = serializers.SerializerMethodField()
+    merchant_upi_qr = serializers.SerializerMethodField()
 
     class Meta:
         model = Order
@@ -270,6 +292,8 @@ class MyOrderDetailSerializer(serializers.ModelSerializer):
             'payment_method',
             'payment_method_display',
             'payment_expires_at',
+            'latest_manual_upi',
+            'merchant_upi_qr',
             'items',
             'status_history',
             'created_at',
@@ -277,6 +301,20 @@ class MyOrderDetailSerializer(serializers.ModelSerializer):
 
     def get_delivery_charge_configured(self, obj):
         return obj.delivery_charge is not None
+
+    def get_latest_manual_upi(self, obj):
+        if obj.payment_method != Order.PaymentMethod.UPI_QR:
+            return None
+        submission = obj.manual_upi_payments.first()
+        return ManualUPIPaymentSafeSerializer(submission).data if submission is not None else None
+
+    def get_merchant_upi_qr(self, obj):
+        if obj.payment_method != Order.PaymentMethod.UPI_QR:
+            return None
+        return get_safe_merchant_upi_config(
+            request=self.context.get('request'),
+            fallback_to_latest=True,
+        )
 
 
 class OrderCreateSerializer(serializers.Serializer):
@@ -371,7 +409,11 @@ class OrderCreateSerializer(serializers.Serializer):
     def validate_payment_method(self, value):
         if value == Order.PaymentMethod.RAZORPAY and not is_razorpay_configured():
             raise serializers.ValidationError(
-                'Online payment is currently unavailable. Please choose Pay on Delivery / Store Pickup instead.'
+                'Online payment is currently unavailable. Please choose another payment method.'
+            )
+        if value == Order.PaymentMethod.UPI_QR and not is_upi_qr_configured():
+            raise serializers.ValidationError(
+                'PhonePe / UPI QR payment is currently unavailable. Please choose another payment method.'
             )
         return value
 
@@ -615,7 +657,10 @@ class OrderCreateSerializer(serializers.Serializer):
                 is_customer_visible=True,
             )
 
-            if payment_method == Order.PaymentMethod.PAY_ON_DELIVERY:
+            if payment_method in (
+                Order.PaymentMethod.PAY_ON_DELIVERY,
+                Order.PaymentMethod.UPI_QR,
+            ):
                 transaction.on_commit(
                     lambda order_id=order.id: send_order_emails(
                         order_id,

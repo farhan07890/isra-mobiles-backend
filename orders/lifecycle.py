@@ -109,10 +109,18 @@ def validate_status_transition(order, new_status):
         )
 
     if (
-        order.payment_method == Order.PaymentMethod.RAZORPAY
+        order.payment_method in (
+            Order.PaymentMethod.RAZORPAY,
+            Order.PaymentMethod.UPI_QR,
+        )
         and order.payment_status != Order.PaymentStatus.PAID
         and new_status != Order.OrderStatus.CANCELLED
     ):
+        if order.payment_method == Order.PaymentMethod.UPI_QR:
+            raise ValidationError(
+                'UPI QR orders cannot be confirmed or fulfilled until an authorised '
+                'administrator verifies the incoming payment and marks it paid.'
+            )
         if order.payment_expires_at and timezone.now() >= order.payment_expires_at:
             raise ValidationError(
                 'This unpaid online order has expired and cannot be confirmed or fulfilled. '
@@ -148,6 +156,14 @@ def transition_order_status(
                 user=changed_by,
                 reason=note or f'Released reservation on cancellation of order {locked_order.order_number}',
             )
+            if locked_order.payment_method == Order.PaymentMethod.UPI_QR:
+                from payments.services import expire_manual_upi_for_order
+
+                expire_manual_upi_for_order(
+                    locked_order,
+                    actor=changed_by,
+                    note=note or f'Order {locked_order.order_number} cancelled before payment approval.',
+                )
         elif (
             locked_order.fulfilment_method == Order.FulfilmentMethod.HOME_DELIVERY
             and new_status == Order.OrderStatus.SHIPPED

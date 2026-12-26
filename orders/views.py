@@ -10,7 +10,8 @@ from customers.security import (
     IsActiveCustomer,
     get_authenticated_customer,
 )
-from payments.gateway import is_razorpay_configured
+from payments.gateway import get_razorpay_mode, is_razorpay_configured
+from payments.services import get_safe_merchant_upi_config
 from .models import Order
 from .serializers import (
     MyOrderDetailSerializer,
@@ -45,6 +46,7 @@ def checkout_config(request):
     pickup_map_url = getattr(settings, 'STORE_PICKUP_MAP_URL', '')
     delivery_charge = getattr(settings, 'DELIVERY_CHARGE', None)
     online_enabled = is_razorpay_configured()
+    upi_qr = get_safe_merchant_upi_config(request=request)
 
     return Response({
         'store_pickup_location': pickup_location or None,
@@ -55,7 +57,13 @@ def checkout_config(request):
         'delivery_charge_configured': delivery_charge is not None,
         'online_payment_enabled': online_enabled,
         'online_payment_gateway': 'razorpay' if online_enabled else None,
+        'online_payment_mode': get_razorpay_mode() if online_enabled else None,
         'payment_currency': getattr(settings, 'RAZORPAY_CURRENCY', 'INR'),
+        'upi_qr_enabled': upi_qr['enabled'],
+        'upi_qr_merchant_name': upi_qr['merchant_name'],
+        'upi_qr_vpa': upi_qr['upi_id'],
+        'upi_qr_image_url': upi_qr['qr_image_url'],
+        'upi_qr_instructions': upi_qr['instructions'],
     })
 
 
@@ -106,5 +114,5 @@ class MyOrderDetailAPIView(generics.RetrieveAPIView):
         return (
             Order.objects
             .filter(customer=customer)
-            .prefetch_related('items', 'status_history')
+            .prefetch_related('items', 'status_history', 'manual_upi_payments')
         )

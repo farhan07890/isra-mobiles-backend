@@ -229,6 +229,12 @@ STORAGES = {
 if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
     USE_X_FORWARDED_HOST = True
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    X_FRAME_OPTIONS = 'DENY'
+    SECURE_REFERRER_POLICY = 'strict-origin-when-cross-origin'
+    SECURE_SSL_REDIRECT = (
+        os.getenv('DJANGO_SECURE_SSL_REDIRECT', 'False').lower() == 'true'
+    )
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
@@ -274,6 +280,10 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'otp_request': os.getenv('OTP_REQUEST_IP_THROTTLE', '30/hour'),
         'otp_verify': os.getenv('OTP_VERIFY_IP_THROTTLE', '60/hour'),
+        'payment_create': os.getenv('PAYMENT_CREATE_IP_THROTTLE', '30/hour'),
+        'payment_verify': os.getenv('PAYMENT_VERIFY_IP_THROTTLE', '60/hour'),
+        'payment_status': os.getenv('PAYMENT_STATUS_IP_THROTTLE', '120/hour'),
+        'payment_upi_utr': os.getenv('PAYMENT_UPI_UTR_IP_THROTTLE', '20/hour'),
     }
 }
 
@@ -314,13 +324,13 @@ STORE_PICKUP_MAP_URL = os.getenv(
 SHOP_OWNER_EMAIL = os.getenv('SHOP_OWNER_EMAIL', '').strip()
 DELIVERY_CHARGE = _parse_optional_decimal(os.getenv('DELIVERY_CHARGE', '').strip())
 
-# Razorpay payment gateway configuration (Test Mode only until production rollout)
+# Razorpay payment gateway configuration (Set RAZORPAY_TEST_MODE_ONLY=False in Render only with rzp_live_ keys)
 RAZORPAY_ENABLED = os.getenv('RAZORPAY_ENABLED', 'False').lower() == 'true'
 RAZORPAY_KEY_ID = os.getenv('RAZORPAY_KEY_ID', '').strip()
 RAZORPAY_KEY_SECRET = os.getenv('RAZORPAY_KEY_SECRET', '').strip()
 RAZORPAY_WEBHOOK_SECRET = os.getenv('RAZORPAY_WEBHOOK_SECRET', '').strip()
 RAZORPAY_CURRENCY = os.getenv('RAZORPAY_CURRENCY', 'INR').strip().upper() or 'INR'
-RAZORPAY_TEST_MODE_ONLY = True
+RAZORPAY_TEST_MODE_ONLY = os.getenv('RAZORPAY_TEST_MODE_ONLY', 'True').lower() == 'true'
 UNPAID_ONLINE_ORDER_EXPIRY_MINUTES = int(
     os.getenv('UNPAID_ONLINE_ORDER_EXPIRY_MINUTES', '30')
 )

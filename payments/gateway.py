@@ -2,10 +2,13 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 from abc import ABC, abstractmethod
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 from django.conf import settings
+
+_GATEWAY_ID_REGEX = re.compile(r'^[A-Za-z0-9_]{3,100}$')
 
 
 class PaymentConfigurationError(Exception):
@@ -20,18 +23,30 @@ class SignatureVerificationError(Exception):
     """Raised when a payment checkout or webhook signature is invalid."""
 
 
+def _is_valid_key_prefix(key_id):
+    return key_id.startswith('rzp_test_') or key_id.startswith('rzp_live_')
+
+
 def is_razorpay_configured():
     if not getattr(settings, 'RAZORPAY_ENABLED', False):
         return False
     key_id = (getattr(settings, 'RAZORPAY_KEY_ID', '') or '').strip()
     key_secret = (getattr(settings, 'RAZORPAY_KEY_SECRET', '') or '').strip()
-    if not key_id or not key_secret:
+    if not key_id or not key_secret or not _is_valid_key_prefix(key_id):
         return False
-    if key_id.startswith('rzp_live_') and getattr(
-        settings, 'RAZORPAY_TEST_MODE_ONLY', True
+    if key_id.startswith('rzp_live_') and (
+        getattr(settings, 'RAZORPAY_TEST_MODE_ONLY', True)
+        or getattr(settings, 'DEBUG', False)
     ):
         return False
     return True
+
+
+def get_razorpay_mode():
+    if not is_razorpay_configured():
+        return None
+    key_id = (getattr(settings, 'RAZORPAY_KEY_ID', '') or '').strip()
+    return 'live' if key_id.startswith('rzp_live_') else 'test'
 
 
 class PaymentGateway(ABC):
@@ -92,11 +107,16 @@ class RazorpayGateway(PaymentGateway):
                 raise PaymentConfigurationError(
                     'Razorpay payment gateway credentials are not configured.'
                 )
-            if self.key_id.startswith('rzp_live_') and getattr(
-                settings, 'RAZORPAY_TEST_MODE_ONLY', True
+            if not _is_valid_key_prefix(self.key_id):
+                raise PaymentConfigurationError(
+                    'Razorpay Key ID format is invalid.'
+                )
+            if self.key_id.startswith('rzp_live_') and (
+                getattr(settings, 'RAZORPAY_TEST_MODE_ONLY', True)
+                or getattr(settings, 'DEBUG', False)
             ):
                 raise PaymentConfigurationError(
-                    'Live Razorpay keys are blocked while running in test-mode-only configuration.'
+                    'Live Razorpay keys are blocked while running in test-mode-only or DEBUG configuration.'
                 )
 
     def _auth_header(self):
@@ -154,9 +174,12 @@ class RazorpayGateway(PaymentGateway):
         return self._request_json('POST', '/orders', payload)
 
     def fetch_payment(self, gateway_payment_id):
-        if not gateway_payment_id:
+        cleaned_id = str(gateway_payment_id or '').strip()
+        if not cleaned_id:
             raise PaymentGatewayError('Gateway payment ID is required.')
-        return self._request_json('GET', f'/payments/{gateway_payment_id}')
+        if not _GATEWAY_ID_REGEX.fullmatch(cleaned_id):
+            raise PaymentGatewayError('Gateway payment ID format is invalid.')
+        return self._request_json('GET', f'/payments/{cleaned_id}')
 
     def verify_checkout_signature(self, *, gateway_order_id, gateway_payment_id, signature):
         if not gateway_order_id or not gateway_payment_id or not signature:
